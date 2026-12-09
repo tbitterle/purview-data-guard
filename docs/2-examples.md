@@ -1,0 +1,69 @@
+# Examples
+
+All examples use fictitious IDs. `clientSecret` and `hashKey` are sensitive values. In API Manager they are stored as secrets; in Local Mode use a secret reference.
+
+## 1. MCP server: DLP on prompts and results, masking from the Purview Data Map
+```yaml
+tenantId: "11111111-2222-3333-4444-555555555555"
+clientId: "<gateway app registration client id>"
+clientSecret: "<secret>"
+protectedAppId: "<app id that represents the agent in Purview DLP policies>"
+protectedAppName: "Altura order agent"
+purviewService: "https://altura-purview.purview.azure.com"
+failureMode: closed
+assetMappings:
+  - tool: get_customer
+    typeName: azure_sql_table
+    qualifiedName: "mssql://altura-sql.database.windows.net/crm/dbo/customers"
+maskRules:
+  - { classification: "MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER", action: last4 }
+  - { classification: "MICROSOFT.FINANCIAL.*",                 action: "null" }
+  - { classification: "MICROSOFT.PERSONAL.EMAIL",              action: hash }
+  - { classification: "ALTURA.TRADE_SECRET",                   action: block }
+hashKey: "<random 32+ chars>"
+```
+A `tools/call get_customer` returns rows, and the agent receives:
+```json
+{"name":"Anna Muster","iban":null,"card":"****1234","email":"tok_3f9c0e1a7b2d4c55","region":"CH"}
+```
+Purview `processContent(downloadText)` evaluates this masked result. Purview audit records the interaction under the user's `oid` and the protected app.
+
+## 2. Without the Data Map (retirement-proof): static classifications
+```yaml
+classificationSource: static
+staticClassifications:
+  - { tool: get_customer, field: iban,  classification: "MICROSOFT.FINANCIAL.EU.IBAN" }
+  - { tool: get_customer, field: email, classification: "MICROSOFT.PERSONAL.EMAIL" }
+  - { tool: /api/v1/suppliers, field: bank_account, classification: "MICROSOFT.FINANCIAL.EU.IBAN" }
+maskRules:
+  - { classification: "MICROSOFT.FINANCIAL.*",    action: "null" }
+  - { classification: "MICROSOFT.PERSONAL.EMAIL", action: hash }
+```
+The classifications can come from a Purview export, the OneLake catalog or Informatica CDGC. Keep them in source control and review them like code.
+
+## 3. Pilot first: audit mode
+```yaml
+mode: audit
+failureMode: open
+```
+Everything is sent to Purview, so DSPM for AI fills up, but nothing is blocked or masked. Gateway logs show `would-block` and `would-mask`. Use this for a few weeks, then switch to `mode: enforce` and `failureMode: closed`.
+
+## 4. Autonomous agent (no end user)
+```yaml
+fallbackUserId: "<object id of the agent's Entra identity or a service account>"
+```
+Purview evaluates the call against the policies that target this identity. Without a fallback, calls with no user are blocked (`identity-required`) when `failureMode: closed`.
+
+## 5. LLM route (OpenAI-compatible)
+```yaml
+protocol: llm
+inspectResponses: true
+classificationSource: none
+```
+A blocked prompt returns HTTP 403 `{"error":{"code":"content_blocked","type":"policy_violation",...}}`, which OpenAI SDKs raise as a normal API error.
+
+## 6. Break-glass client
+```yaml
+exemptClientIds: ["breakglass-ops-client"]
+```
+Every exempt call is logged at WARN level. Review these logs.

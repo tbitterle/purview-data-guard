@@ -1,0 +1,313 @@
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: Extension
+metadata:
+  labels:
+    title: Purview Data Guard
+    category: Security
+    description: >-
+      Microsoft Purview as the decision point for agent traffic: DLP verdicts (Graph
+      processContent) on MCP, A2A and LLM calls, plus classification-driven field
+      masking. Community policy, not a MuleSoft product.
+    metadata/interfaceScope: api
+    metadata/capabilities/assetTypes: http,rest,mcp,a2a,a2a_v1,llm
+spec:
+  extends:
+    - name: extension-definition
+      namespace: default
+  properties:
+    # ---- Entra ID / Purview connection -------------------------------------------------
+    tenantId:
+      type: string
+      description: Microsoft Entra tenant ID (GUID) of the Purview tenant.
+    clientId:
+      type: string
+      description: >-
+        Application (client) ID of the Entra app registration the gateway uses to call
+        Microsoft Graph (application permissions Content.Process.All and
+        ProtectionScopes.Compute.All) and, optionally, the Purview Data Map.
+    clientSecret:
+      type: string
+      description: Client secret of that app registration. Stored as a sensitive value.
+      "@context":
+        "@characteristics":
+          - security:sensitive
+    tokenService:
+      type: string
+      format: service
+      description: Entra token endpoint host.
+      default: https://login.microsoftonline.com
+    graphService:
+      type: string
+      format: service
+      description: Microsoft Graph host (sovereign clouds use their own host).
+      default: https://graph.microsoft.com
+    graphApiVersion:
+      type: string
+      description: Graph API version segment for the Purview data security APIs.
+      enum: [v1.0, beta]
+      default: v1.0
+    purviewService:
+      type: string
+      format: service
+      description: >-
+        Optional. Purview account endpoint used for Data Map (Atlas v2) lookups of column
+        classifications, e.g. https://contoso.purview.azure.com. Leave empty to disable
+        classification-driven field masking.
+    purviewApiVersion:
+      type: string
+      description: api-version query parameter for Data Map calls.
+      default: "2023-09-01"
+    # ---- Identity of the governed AI app (what Purview sees) ---------------------------
+    protectedAppId:
+      type: string
+      description: >-
+        Entra application ID that represents the governed AI app or agent in Purview
+        (policy location). DLP for AI policies are scoped to this location.
+    protectedAppName:
+      type: string
+      description: Display name reported to Purview audit / DSPM for AI.
+      default: Omni Gateway governed agent
+    protectedAppVersion:
+      type: string
+      default: "1.0"
+    agentBlueprintId:
+      type: string
+      description: >-
+        Optional Entra Agent ID blueprint ID of the governed agent. When set, it is sent
+        as processConversationMetadata.agents[] (aiAgentInfo, Graph v1.0 since 2026-02-06),
+        so Purview attributes the interaction to the agent.
+      default: ""
+    agentInstanceId:
+      type: string
+      description: Optional Entra agent identity (instance) ID, sent with agentBlueprintId.
+      default: ""
+    auditWithoutScope:
+      type: boolean
+      description: >-
+        When no Purview protection scope applies, record the interaction with
+        contentActivities (metadata only, no content), as Microsoft recommends, so it still
+        shows up in Purview audit / DSPM for AI.
+      default: true
+    userIdClaim:
+      type: string
+      description: >-
+        Claim that carries the Entra object ID (oid) of the end user. Read from the
+        Authentication object of an upstream JWT Validation policy. If that object has no
+        claims, it is read from the bearer token payload, which that policy has already
+        validated.
+      default: oid
+    fallbackUserId:
+      type: string
+      description: >-
+        Optional Entra object ID used when no end-user identity is present, e.g. an
+        autonomous agent identity or a service account. Empty means apply failureMode.
+      default: ""
+    # ---- Behaviour ---------------------------------------------------------------------
+    mode:
+      type: string
+      description: >-
+        'enforce' acts on Purview restrictAccess verdicts and masking rules. 'audit' only
+        reports the activity to Purview and logs the would-be decision.
+      enum: [enforce, audit]
+      default: enforce
+    inspectRequests:
+      type: boolean
+      description: Send prompts and tool arguments to Purview (activity uploadText).
+      default: true
+    inspectResponses:
+      type: boolean
+      description: Send tool results and completions to Purview (activity downloadText).
+      default: true
+    failureMode:
+      type: string
+      description: >-
+        What to do when Purview or Entra is unreachable, slow, throttled (429) or returns
+        an invalid response, or when no user identity is available. 'closed' blocks (the
+        safer choice for regulated data). 'open' forwards and logs a warning.
+      enum: [open, closed]
+      default: closed
+    timeoutMs:
+      type: integer
+      description: Timeout per outbound call to Entra, Graph or Purview, in milliseconds.
+      default: 1500
+      minimum: 100
+      maximum: 10000
+    scopeCacheTtlSeconds:
+      type: integer
+      description: TTL of cached Purview protection scopes per user.
+      default: 300
+      minimum: 0
+      maximum: 3600
+    classificationCacheTtlSeconds:
+      type: integer
+      description: TTL of cached Data Map column classifications per asset.
+      default: 900
+      minimum: 0
+      maximum: 86400
+    maxInspectBytes:
+      type: integer
+      description: >-
+        Maximum text size sent to Purview per call. Longer text is truncated, and the
+        isTruncated flag tells Purview so.
+      default: 65536
+      minimum: 1024
+      maximum: 1048576
+    oversizeContent:
+      type: string
+      description: >-
+        Text longer than maxInspectBytes. 'block' (default) rejects the call, so nobody can
+        pad content past the inspected window. 'truncate' sends the first maxInspectBytes
+        to Purview and sets isTruncated; content after that window is NOT inspected. For
+        LLM routes with long histories, raise maxInspectBytes rather than truncating.
+      enum: [truncate, block]
+      default: block
+    maxBufferBytes:
+      type: integer
+      description: >-
+        Largest response body the policy buffers to inspect or mask. Larger, chunked,
+        compressed and streaming (SSE) responses are handled by uninspectableResponses.
+      default: 1048576
+      minimum: 1024
+      maximum: 8388608
+    uninspectableResponses:
+      type: string
+      description: >-
+        Responses the policy cannot inspect: compressed bodies, oversize bodies, non-JSON
+        bodies, and SSE streams that do not answer a JSON-RPC request. 'allow' forwards
+        them and logs. 'block' replaces them with a block notice. Tools with masking
+        configured always block. JSON (including +json media types) and the SSE answer to
+        a JSON-RPC POST (MCP Streamable HTTP) are buffered and inspected.
+      enum: [allow, block]
+      default: allow
+    forceJsonResponses:
+      type: boolean
+      description: >-
+        MCP only. Rewrites the request Accept header to application/json so that
+        Streamable HTTP servers answer with an inspectable JSON body instead of SSE.
+        Test this against your MCP server first.
+      default: false
+    protocol:
+      type: string
+      description: >-
+        Payload shape. 'auto' detects MCP, A2A, LLM (OpenAI-compatible chat) or plain
+        HTTP JSON.
+      enum: [auto, mcp, a2a, llm, http]
+      default: auto
+    blockMessage:
+      type: string
+      description: >-
+        Notice returned to the caller (an agent or a human) when content is blocked. It
+        never echoes the blocked content.
+      default: "This request was blocked by your organization's data protection policy."
+    mcpBlockStyle:
+      type: string
+      description: >-
+        'toolResult' answers a blocked tools/call with isError:true so the model can
+        read the notice and adapt. 'jsonRpcError' returns a JSON-RPC error instead.
+      enum: [toolResult, jsonRpcError]
+      default: toolResult
+    # ---- Classification-driven masking ---------------------------------------------------
+    assetMappings:
+      type: array
+      description: >-
+        Maps an MCP tool (or a REST path prefix) to the Purview Data Map asset that holds
+        its data. The asset's column classifications then drive field masking.
+      items:
+        type: object
+        properties:
+          tool:
+            type: string
+            description: MCP tool name, or a path prefix starting with '/' for REST or HTTP.
+          typeName:
+            type: string
+            description: Atlas type name of the asset, e.g. azure_sql_table or databricks_table.
+          qualifiedName:
+            type: string
+            description: Atlas qualifiedName of the asset.
+        required: [tool, typeName, qualifiedName]
+      default: []
+    classificationSource:
+      type: string
+      description: >-
+        Where the column classifications that drive masking come from.
+        'purviewDataMap' looks them up at runtime in the Purview Data Map (Atlas v2) through
+        assetMappings. Microsoft announced end of support for Purview Data Governance
+        (Unified Catalog / Data Map) on 2027-11-12. 'static' uses staticClassifications,
+        e.g. exported from Purview, the OneLake catalog or Informatica CDGC. 'none'
+        disables masking and runs DLP only.
+      enum: [purviewDataMap, static, none]
+      default: purviewDataMap
+    staticClassifications:
+      type: array
+      description: >-
+        Used when classificationSource is 'static'. Each entry gives a tool (or REST path
+        prefix), a field name and a classification name.
+      items:
+        type: object
+        properties:
+          tool:
+            type: string
+          field:
+            type: string
+          classification:
+            type: string
+        required: [tool, field, classification]
+      default: []
+    unstructuredText:
+      type: string
+      description: >-
+        For tools with masking configured. MCP content[].text that is not JSON cannot be
+        masked field by field. 'withhold' replaces it with a notice. 'allow' passes it on
+        and relies on Purview DLP for the response. Microsoft documents DLP rules for
+        Entra apps as prompt-side only today, so 'withhold' is the safer choice.
+      enum: [allow, withhold]
+      default: withhold
+    unmappedFields:
+      type: string
+      description: >-
+        For tools with masking configured. 'redact' nulls every scalar field whose key is
+        not a column the catalog knows (classified or not), so a renamed or aliased column
+        cannot carry a classified value out. 'allow' masks classified columns only.
+        'auto' (default) means 'redact' with classificationSource purviewDataMap (the full
+        column list is known) and 'allow' with static classifications.
+      enum: [auto, allow, redact]
+      default: auto
+    maskRules:
+      type: array
+      description: >-
+        Masking action per classification. 'classification' matches the Purview
+        classification typeName exactly, or as a prefix when it ends with '*', e.g.
+        MICROSOFT.FINANCIAL.*. The first matching rule wins.
+      items:
+        type: object
+        properties:
+          classification:
+            type: string
+          action:
+            type: string
+            enum: [redact, "null", last4, hash, remove, block]
+        required: [classification, action]
+      default: []
+    hashKey:
+      type: string
+      description: >-
+        Secret mixed into the 'hash' mask action, so tokens stay stable within one
+        deployment but cannot be reversed by brute force.
+      default: ""
+      "@context":
+        "@characteristics":
+          - security:sensitive
+    exemptClientIds:
+      type: array
+      description: >-
+        Client IDs (from Client ID Enforcement or JWT) that bypass the policy, such as a
+        break-glass or test client. Exemptions are logged on every call.
+      items:
+        type: string
+      default: []
+  required:
+    - tenantId
+    - clientId
+    - clientSecret
+    - protectedAppId

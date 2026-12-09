@@ -1,0 +1,86 @@
+# Copyright 2026 The purview-data-guard authors. Licensed under Apache-2.0.
+# Instance A (8081): no auth policy, fallbackUserId (autonomous agent identity), fail closed.
+---
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: ApiInstance
+metadata:
+  name: pdg-fallback
+spec:
+  address: http://0.0.0.0:8081
+  services:
+    upstream:
+      address: http://backend.mock
+      routes:
+        - config:
+            destinationPath: /
+  policies:
+    - policyRef:
+        name: purview-data-guard-flex-v0-1
+      config: &pdg
+        tenantId: "11111111-2222-3333-4444-555555555555"
+        clientId: "gw-client"
+        clientSecret: "s3cr3t"
+        tokenService: "http://login.mock"
+        graphService: "http://graph.mock"
+        purviewService: "http://purview.mock"
+        protectedAppId: "00000000-aaaa-bbbb-cccc-000000000001"
+        protectedAppName: "Altura demo agent"
+        fallbackUserId: "99999999-8888-7777-6666-555555555555"
+        failureMode: closed
+        timeoutMs: 1500
+        hashKey: "local-demo-key"
+        assetMappings:
+          - tool: get_customer
+            typeName: azure_sql_table
+            qualifiedName: "mssql://sql.contoso.example/crm/dbo/customers"
+          - tool: get_recipe
+            typeName: azure_sql_table
+            qualifiedName: "mssql://sql.contoso.example/crm/dbo/customers"
+        maskRules:
+          - classification: "MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER"
+            action: last4
+          - classification: "MICROSOFT.FINANCIAL.*"
+            action: "null"
+          - classification: "MICROSOFT.PERSONAL.EMAIL"
+            action: hash
+          - classification: "ALTURA.TRADE_SECRET"
+            action: block
+---
+# Instance B (8082): JWT Validation (HS256) BEFORE the policy -> end-user oid from the token.
+apiVersion: gateway.mulesoft.com/v1alpha1
+kind: ApiInstance
+metadata:
+  name: pdg-jwt
+spec:
+  address: http://0.0.0.0:8082
+  services:
+    upstream:
+      address: http://backend.mock
+      routes:
+        - config:
+            destinationPath: /
+  policies:
+    - policyRef:
+        name: jwt-validation-flex
+      config:
+        jwtOrigin: httpBearerAuthenticationHeader
+        signingMethod: hmac
+        signingKeyLength: 256
+        jwtKeyOrigin: text
+        textKey: "local-playground-hmac-key-32-bytes!!"
+        skipClientIdValidation: true
+        validateAudClaim: false
+        mandatoryExpClaim: false
+        mandatoryNbfClaim: false
+        validateCustomClaim: false
+    - policyRef:
+        name: purview-data-guard-flex-v0-1
+      config:
+        tenantId: "11111111-2222-3333-4444-555555555555"
+        clientId: "gw-client"
+        clientSecret: "s3cr3t"
+        tokenService: "http://login.mock"
+        graphService: "http://graph.mock"
+        protectedAppId: "00000000-aaaa-bbbb-cccc-000000000001"
+        failureMode: closed
+        inspectResponses: true

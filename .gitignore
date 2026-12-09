@@ -1,0 +1,10 @@
+target/
+.anypoint/
+.DS_Store
+__pycache__/
+# never commit gateway registrations, credentials, test results or generated payloads
+**/playground/config/registration.yaml
+**/playground/config/custom-policies/*
+!**/playground/config/custom-policies/note.txt
+**/playground/e2e/results/
+**/playground/contract/policy-payloads.json

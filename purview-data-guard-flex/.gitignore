@@ -1,0 +1,6 @@
+target/
+.anypoint/
+playground/config/custom-policies/*
+!playground/config/custom-policies/note.txt
+playground/config/registration.yaml
+playground/e2e/results/
