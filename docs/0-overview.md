@@ -28,17 +28,33 @@ Block replies never echo the blocked content and never name the classification t
 
 ## When not to use it
 - Purely Microsoft 365 Copilot traffic. Purview already governs it natively.
-- If you only need regex PII detection on LLM traffic, use the included **PII Detection** or the vendor guardrail policies (Azure AI Content Safety, Bedrock Guardrails, Model Armor). They need no Purview licence.
+- If you only need PII detection, or harmful-content guardrails, use the included MuleSoft policies (**LLM PII Detection**, **A2A PII Detector**, **Azure Content Safety**, **Amazon Bedrock Guardrails**, **Google Model Armor Guardrails**). They need no Purview licence.
+- If your data estate is governed in **Informatica CDGC / CDAM** rather than Purview, use the Informatica-based policies listed below.
+
+## How it differs from related catalog policies
+The classification and the DLP verdict come from **Purview**. The gateway only enforces them. The closest catalog entries:
+
+| Policy | What it does | What is different here / what is reused |
+|---|---|---|
+| **MCP Tool Response Field Masking** (P4A) | Masks fields you declare by tool name + JSON path. Deterministic, no detection, no external service. | Same masking actions, but *which* fields are masked comes from Purview column classifications (or a static export), and Purview DLP also decides block/allow on prompts and results for MCP, A2A and LLM. Use Field Masking when the paths are fixed and there is no Purview. |
+| **MCP Tool Response Field Entitlement Filter**, **Field-Level Entitlement Filter** (P4A) | Derive per-field sensitivity live from Informatica CDGC and project each field for the caller. | Same pattern with a different system of record: Purview Data Map instead of CDGC, plus Purview DLP verdicts and Purview audit (DSPM for AI). |
+| **MCP Cloud Data Access Enforcement** (P4A) | Applies Informatica CDAM data filter / masking policies to MCP tool results. | The Informatica counterpart. Choose by where your data-access rules live. |
+| **IDMC Data Classification Gate**, **CDGC Purpose Binding**, **CDGC Semantic Contract** (P4A) | Gate, purpose-check or annotate calls from CDGC classifications. | Complementary. An Informatica CDGC **classification adapter** for this policy is planned, not implemented: today `classificationSource` is `purviewDataMap`, `static` or `none`. |
+| **LLM PII Detection**, **A2A PII Detector**, content guardrails (MuleSoft included) | Detect PII or harmful content in the gateway itself. | No Purview licence needed, but no Purview DLP rules, no Purview audit and no masking from catalog classifications. They can run in the same chain. |
+| **MCP Support** (MuleSoft included) | Required on every MCP server instance. | Runs first (order 1). This policy relies on it for MCP framing. |
 
 ## Placement
 1. Authentication first: **JWT Validation** (Entra ID) or **Client ID Enforcement**. The end user's Entra `oid` comes from the authenticated token. A raw header never sets it.
 2. For MCP: after **MCP Support**.
 3. Then **Purview Data Guard**.
-4. Optional: put the regex **PII Detection** policy before it as a cheap first line.
+4. Optional: put an included PII detection policy (**LLM PII Detection** or **A2A PII Detector**) before it as a first line that needs no external call.
 
 ## Limits
 - **Purview Data Map retirement.** Microsoft announced end of support for Purview Data Governance (Unified Catalog / Data Map) on **2027-11-12**. DLP, labels and `processContent` stay. Use `classificationSource: static` (exported classifications) to stay independent of it.
-- **Streaming:** the SSE answer to a JSON-RPC POST (MCP Streamable HTTP, A2A streaming) is buffered and inspected event by event. Long-lived SSE streams (server notifications on GET) and compressed responses are not inspected. `uninspectableResponses` decides between allow (logged) and block. For MCP, `forceJsonResponses` asks Streamable HTTP servers for a JSON body.
+- **Streaming:** the SSE answer to a JSON-RPC POST (MCP Streamable HTTP, A2A streaming) is buffered and inspected event by event. Long-lived SSE streams (server notifications on GET) and compressed responses are not inspected. `uninspectableResponses` decides between allow (logged) and block. For MCP, `forceJsonResponses` (opt-in) asks Streamable HTTP servers for a JSON body. Masking does not need it, and spec-strict servers answer 406 to a JSON-only `Accept`.
 - Masking applies to **structured JSON fields**, including JSON inside MCP `content[].text`. With `unmappedFields: redact` (default with the Data Map), fields that aren't known catalog columns are nulled. Free text of masked tools is withheld. Free text of other tools is evaluated by Purview DLP (block or allow) but not redacted.
-- **Latency:** one or two Graph round trips per governed call, on top of the cached token and scopes. The policy's own cost is small (about 1 ms p50 on a local gateway including two round trips to a local Purview stand-in). Real latency is dominated by the Graph round trips, so budget about 100–400 ms and measure it in your region.
+- **Latency:** one or two Graph round trips per governed call, on top of the cached token and scopes. The policy's own cost is small; real latency is dominated by the Graph round trips, so measure it in your region. The default `timeoutMs` is 1500; against slow test mocks we used 3000.
+- **Runtime floor and replicas:** built with PDK 1.10 and `--min-runtime-version 1.12.1`, so it needs Omni/Flex Gateway **1.12.1 or later** (tested on 1.14.4 managed and the current local-mode image). Tokens, protection scopes and classifications are cached **per replica** by default. With several replicas, `cacheStore: remote` shares scopes and classifications through the gateway's Shared Storage (Redis); tokens always stay local. See Configuration.
+- **Request bodies:** only JSON-like bodies (JSON, `+json`, `text/*`) up to `maxBufferBytes` are buffered. Binary or oversize bodies on MCP/A2A/LLM routes are rejected (415 / 413) without buffering; on plain REST routes they pass headers-only unless they exceed the size cap.
+- **Live-tenant gap:** verified against the Graph v1.0 CSDL and against A2D mocks of Graph and Purview, not yet against a live Purview tenant. See the FAQ.
 - Purview evaluates against its **own policies and licensing**. Pay-as-you-go billing for non-Microsoft AI apps may apply. See the FAQ.

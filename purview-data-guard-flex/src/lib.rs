@@ -30,6 +30,7 @@ use anyhow::{anyhow, Result};
 use base64::Engine;
 use pdk::authentication::{Authentication, AuthenticationHandler};
 use pdk::cache::{Cache, CacheBuilder};
+use pdk::data_storage::{DataStorage, DataStorageBuilder, RemoteDataStorage, StoreMode};
 use pdk::hl::timer::{Clock, Timer};
 use pdk::hl::*;
 use pdk::logger;
@@ -90,6 +91,7 @@ pub struct Settings {
     timeout: Duration,
     scope_ttl: u64,
     class_ttl: u64,
+    cache_remote: bool,
     max_inspect: usize,
     max_buffer: usize,
     oversize_block: bool,
@@ -205,6 +207,7 @@ impl Settings {
             timeout: Duration::from_millis(clamp(c.timeout_ms, 1500, 100, 10_000) as u64),
             scope_ttl: clamp(c.scope_cache_ttl_seconds, 300, 0, 3600) as u64,
             class_ttl: clamp(c.classification_cache_ttl_seconds, 900, 0, 86_400) as u64,
+            cache_remote: c.cache_store.as_deref() == Some("remote"),
             max_inspect: clamp(c.max_inspect_bytes, 65_536, 1024, 1_048_576) as usize,
             max_buffer: clamp(c.max_buffer_bytes, 1_048_576, 1024, 8_388_608) as usize,
             oversize_block: opt_str(&c.oversize_content, "block") == "block",
@@ -272,8 +275,64 @@ impl Settings {
 pub struct Core {
     s: Settings,
     tokens: Box<dyn Cache>,
-    scopes: Box<dyn Cache>,
-    classes: Box<dyn Cache>,
+    scopes: Tier,
+    classes: Tier,
+}
+
+/// Rule T8 / Tommaso #3: protection scopes and column classifications live in a per-replica
+/// in-memory cache (L1). With `cacheStore: remote` they are also written to the gateway's
+/// remote DataStorage (Shared Storage), so all replicas share one compute result and a
+/// `protectionScopeState: modified` invalidation reaches every replica. Entra tokens are never
+/// written to remote storage. Any remote error is treated as a cache miss (the policy then
+/// calls Graph), so a missing or broken Shared Storage never weakens enforcement.
+pub struct Tier {
+    local: Box<dyn Cache>,
+    remote: Option<RemoteDataStorage>,
+}
+
+impl Tier {
+    async fn get(&self, key: &str) -> Option<Vec<u8>> {
+        if let Some(b) = self.local.get(key) {
+            return Some(b);
+        }
+        let r = self.remote.as_ref()?;
+        match r.get::<String>(key).await {
+            Ok(Some((v, _))) => {
+                let b = v.into_bytes();
+                let _ = self.local.save(key, b.clone());
+                Some(b)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                logger::debug!("{TAG} remote cache get failed, treated as miss: {e:?}");
+                None
+            }
+        }
+    }
+
+    async fn save(&self, key: &str, b: Vec<u8>) {
+        let _ = self.local.save(key, b.clone());
+        if let (Some(r), Ok(v)) = (self.remote.as_ref(), String::from_utf8(b)) {
+            if let Err(e) = r.store(key, &StoreMode::Always, &v).await {
+                logger::debug!("{TAG} remote cache store failed: {e:?}");
+            }
+        }
+    }
+
+    async fn delete(&self, key: &str) {
+        let _ = self.local.delete(key);
+        if let Some(r) = self.remote.as_ref() {
+            if let Err(e) = r.delete(key).await {
+                logger::debug!("{TAG} remote cache delete failed: {e:?}");
+            }
+        }
+    }
+}
+
+fn class_key(type_name: &str, qualified_name: &str) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(format!("{type_name}|{qualified_name}").as_bytes());
+    format!("c_{}", hex::encode(&d[..16]))
 }
 
 #[derive(Debug)]
@@ -360,7 +419,7 @@ impl Core {
     async fn scope(&self, client: &HttpClient, user: &str, now: u64) -> std::result::Result<Scope, Fail> {
         let key = scope_key(user, &self.s.app_id);
         if self.s.scope_ttl > 0 {
-            if let Some(b) = self.scopes.get(&key) {
+            if let Some(b) = self.scopes.get(&key).await {
                 if let Ok((exp, sc)) = serde_json::from_slice::<(u64, Scope)>(&b) {
                     if exp > now {
                         return Ok(sc);
@@ -386,7 +445,7 @@ impl Core {
         }
         let sc = purview::parse_scopes(resp.body(), &self.s.app_id, resp.header("etag").map(|e| purview::normalize_etag(e))).map_err(Fail::Upstream)?;
         if self.s.scope_ttl > 0 {
-            let _ = self.scopes.save(&key, serde_json::to_vec(&(now + self.s.scope_ttl, &sc)).unwrap_or_default());
+            self.scopes.save(&key, serde_json::to_vec(&(now + self.s.scope_ttl, &sc)).unwrap_or_default()).await;
         }
         Ok(sc)
     }
@@ -473,16 +532,16 @@ impl Core {
         }
         let v = purview::parse_process(resp.body()).map_err(Fail::Upstream)?;
         if v.scope_modified {
-            let _ = self.scopes.delete(&scope_key(user, &self.s.app_id));
+            self.scopes.delete(&scope_key(user, &self.s.app_id)).await;
         }
         Ok(v)
     }
 
     async fn columns(&self, client: &HttpClient, m: &Mapping, now: u64) -> std::result::Result<ColumnClasses, Fail> {
         let svc = self.s.purview_svc.as_ref().ok_or_else(|| Fail::Upstream("purviewService not configured".into()))?;
-        let key = format!("{}|{}", m.type_name, m.qualified_name);
+        let key = class_key(&m.type_name, &m.qualified_name);
         if self.s.class_ttl > 0 {
-            if let Some(b) = self.classes.get(&key) {
+            if let Some(b) = self.classes.get(&key).await {
                 if let Ok((exp, c)) = serde_json::from_slice::<(u64, ColumnClasses)>(&b) {
                     if exp > now {
                         return Ok(c);
@@ -506,7 +565,7 @@ impl Core {
         }
         let c = purview::parse_atlas_columns(resp.body()).map_err(Fail::Upstream)?;
         if self.s.class_ttl > 0 {
-            let _ = self.classes.save(&key, serde_json::to_vec(&(now + self.s.class_ttl, &c)).unwrap_or_default());
+            self.classes.save(&key, serde_json::to_vec(&(now + self.s.class_ttl, &c)).unwrap_or_default()).await;
         }
         Ok(c)
     }
@@ -630,6 +689,39 @@ fn reply_response(r: proto::Reply) -> Response {
         .with_body(r.body)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BodyGate {
+    /// JSON-ish (or no content-type) and within the cap: buffer and inspect.
+    Buffer,
+    /// A content type that is neither JSON nor text: never buffered.
+    NonJson,
+    /// Declared Content-Length above maxBufferBytes with oversizeContent: block.
+    TooLarge,
+}
+
+/// Rule T2: only JSON-ish bodies are buffered. `text/*` stays buffered on purpose: JSON sent
+/// as text/plain is still inspected (red-team A18), and an absent content-type is buffered so
+/// a missing header cannot be used to skip inspection.
+pub(crate) fn classify_body(content_type: Option<&str>, content_length: Option<usize>, max_buffer: usize, oversize_block: bool) -> BodyGate {
+    let ct = content_type.unwrap_or("").trim().to_ascii_lowercase();
+    let jsonish = ct.is_empty() || ct.contains("json") || ct.starts_with("text/");
+    if !jsonish {
+        return BodyGate::NonJson;
+    }
+    if oversize_block && content_length.map_or(false, |n| n > max_buffer) {
+        return BodyGate::TooLarge;
+    }
+    BodyGate::Buffer
+}
+
+fn body_gate(h: &dyn HeadersHandler, max_buffer: usize, oversize_block: bool) -> BodyGate {
+    let len = h.header("content-length").and_then(|v| v.trim().parse::<usize>().ok());
+    if len == Some(0) {
+        return BodyGate::Buffer;
+    }
+    classify_body(h.header("content-type").as_deref(), len, max_buffer, oversize_block)
+}
+
 fn correlation(h: &dyn HeadersHandler, now: SystemTime) -> String {
     h.header("x-correlation-id")
         .or_else(|| h.header("x-request-id"))
@@ -639,18 +731,30 @@ fn correlation(h: &dyn HeadersHandler, now: SystemTime) -> String {
 
 async fn request_filter(state: RequestState, auth: Authentication, client: HttpClient, core: Rc<Core>, timer: &Timer, pv: &PolicyViolations) -> Flow<Ctx> {
     let s = &core.s;
-    let hb = state.into_headers_body_state().await;
-    let h = hb.handler();
+    // Tommaso review #2 / Rule T2: decide from the headers whether the body is worth buffering.
+    // Only JSON-ish bodies (json, +json, text/*, or no content-type) below the buffer cap are
+    // read. Binary uploads (multipart, octet-stream, images, ...) take the headers-only path.
+    let hs = state.into_headers_state().await;
+    let gate = body_gate(hs.handler(), s.max_buffer, s.oversize_block);
+    let hb_state;
+    let h_state;
+    let (h, raw): (&dyn HeadersHandler, Vec<u8>) = if gate == BodyGate::Buffer {
+        hb_state = hs.into_headers_body_state().await;
+        let raw = if hb_state.contains_body() { hb_state.handler().body() } else { Vec::new() };
+        (hb_state.handler(), raw)
+    } else {
+        h_state = hs;
+        (h_state.handler(), Vec::new())
+    };
     let now = timer.now();
     let path = h.header(":path").unwrap_or_default();
     let corr = correlation(h, now);
     let authz = h.header("authorization");
-    let raw = if hb.contains_body() { h.body() } else { Vec::new() };
     let is_json = h.header("content-type").map_or(false, |t| t.to_ascii_lowercase().contains("json"));
     let encoded = h.header("content-encoding").map_or(false, |e| !e.trim().is_empty() && !e.eq_ignore_ascii_case("identity"));
     let parsed = if raw.is_empty() || encoded { None } else { Some(proto::parse_strict(&raw)) };
     let mut malformed: Option<&'static str> = None;
-    if encoded && !raw.is_empty() {
+    if encoded && (!raw.is_empty() || gate != BodyGate::Buffer) {
         // A compressed request body cannot be inspected but the upstream may decompress it
         // (red-team A09).
         malformed = Some("encoded-request-not-supported");
@@ -690,6 +794,26 @@ async fn request_filter(state: RequestState, auth: Authentication, client: HttpC
             return Flow::Continue(Ctx::default());
         }
     }
+    let mcp_path = {
+        let pp = path.split('?').next().unwrap_or("").trim_end_matches('/').to_ascii_lowercase();
+        pp.ends_with("/mcp") || pp.ends_with("/a2a") || pp.ends_with("/message:send") || pp.ends_with("/message:stream")
+    };
+    if malformed.is_none() && gate != BodyGate::Buffer && (p != Proto::Http || mcp_path || s.masks_operation(&ex.operation, &path)) {
+        // MCP, A2A and LLM are JSON protocols: a body we refuse to buffer (binary content type,
+        // or larger than maxBufferBytes) must not reach the upstream uninspected.
+        let (reason, status) = if gate == BodyGate::TooLarge { ("content-too-large", 413) } else { ("uninspectable", 415) };
+        evidence("request", p, &ex.operation, "blocked", &c, Some(reason), 0, &corr);
+        violation(pv, &c);
+        let r = proto::block_reply(p, None, &s.block_message, reason, false, "request");
+        return Flow::Break(reply_response(proto::with_status(r, status)));
+    }
+    if malformed.is_none() && gate == BodyGate::TooLarge {
+        // plain HTTP JSON above the buffer cap with oversizeContent: block
+        evidence("request", p, &ex.operation, "blocked", &c, Some("content-too-large"), 0, &corr);
+        violation(pv, &c);
+        let r = proto::block_reply(p, None, &s.block_message, "content-too-large", false, "request");
+        return Flow::Break(reply_response(proto::with_status(r, 413)));
+    }
     if let Some(reason) = malformed {
         // Ambiguous or uninspectable request bodies never reach the upstream.
         evidence("request", p, &ex.operation, "blocked", &c, Some(reason), 0, &corr);
@@ -700,9 +824,11 @@ async fn request_filter(state: RequestState, auth: Authentication, client: HttpC
         return Flow::Break(reply_response(proto::with_status(r, 400)));
     }
     let masks = s.masks_operation(&ex.operation, &path);
-    if p == Proto::Mcp && (s.force_json || masks) && h.header("accept").map_or(false, |a| a.contains("text/event-stream")) {
-        // Masked tools need an inspectable JSON body; a client must not be able to opt out by
-        // asking for SSE (red-team R8).
+    if p == Proto::Mcp && s.force_json && h.header("accept").map_or(false, |a| a.contains("text/event-stream")) {
+        // Opt-in only. MCP Streamable HTTP requires clients to accept both JSON and SSE, and
+        // spec-strict servers answer 406 to a JSON-only Accept (found against the A2D mock,
+        // 2026-12-10). Masked tools no longer need it: the SSE answer to a JSON-RPC POST is
+        // parsed and masked per event, and an unparseable stream fails closed (red-team R8).
         h.set_header("accept", "application/json");
     }
     if (s.inspect_res || masks) && h.header("accept-encoding").is_some() {
@@ -1009,7 +1135,7 @@ async fn response_filter(state: ResponseState, data: RequestData<Ctx>, client: H
 }
 
 #[entrypoint]
-async fn configure(launcher: Launcher, Configuration(bytes): Configuration, clock: Clock, cache_builder: CacheBuilder, policy_violations: PolicyViolations) -> Result<()> {
+async fn configure(launcher: Launcher, Configuration(bytes): Configuration, clock: Clock, cache_builder: CacheBuilder, store_builder: DataStorageBuilder, policy_violations: PolicyViolations) -> Result<()> {
     let config: Config = serde_json::from_slice(&bytes).map_err(|e| anyhow!("purview-data-guard: cannot parse configuration: {e}"))?;
     let timer = clock.period(Duration::from_secs(1));
     let settings = match Settings::from_config(&config) {
@@ -1034,11 +1160,27 @@ async fn configure(launcher: Launcher, Configuration(bytes): Configuration, cloc
             return Ok(());
         }
     };
+    // remote stores: ttl = the cache TTL (entries also carry their own expiry)
+    let (remote_scopes, remote_classes) = if settings.cache_remote {
+        logger::info!("{TAG} cacheStore=remote: scopes and classifications shared via remote DataStorage");
+        (
+            Some(store_builder.remote("pdg-scopes", (settings.scope_ttl.max(1) * 1000).min(u32::MAX as u64) as u32)),
+            Some(store_builder.remote("pdg-classes", (settings.class_ttl.max(1) * 1000).min(u32::MAX as u64) as u32)),
+        )
+    } else {
+        (None, None)
+    };
     let core = Rc::new(Core {
         s: settings,
         tokens: Box::new(cache_builder.new("pdg-tokens".to_string()).max_entries(8).build()),
-        scopes: Box::new(cache_builder.new("pdg-scopes".to_string()).max_entries(5000).build()),
-        classes: Box::new(cache_builder.new("pdg-classes".to_string()).max_entries(500).build()),
+        scopes: Tier {
+            local: Box::new(cache_builder.new("pdg-scopes".to_string()).max_entries(5000).build()),
+            remote: remote_scopes,
+        },
+        classes: Tier {
+            local: Box::new(cache_builder.new("pdg-classes".to_string()).max_entries(500).build()),
+            remote: remote_classes,
+        },
     });
     let c_req = Rc::clone(&core);
     let c_res = Rc::clone(&core);

@@ -1,86 +1,95 @@
 # Copyright 2026 The purview-data-guard authors. Licensed under Apache-2.0.
-# Instance A (8081): no auth policy, fallbackUserId (autonomous agent identity), fail closed.
+# Local Omni (Flex) Gateway in local mode. Every upstream and every Microsoft endpoint is an A2D mock:
+#   Entra token + Graph (compute / processContent / contentActivities) + Purview Data Map -> A2D REST mock 285da8e7
+#   (marker scenarios: BLOCKME = DLP block, FAIL500, RATE429, GARBAGE, SLOWME). The wire contract is checked
+#   separately against the Graph CSDL (playground/contract/graph_contract.py). All IDs and secrets are fictitious.
+# One listener, path routes; the regex capture group is what gets appended to destinationPath.
 ---
 apiVersion: gateway.mulesoft.com/v1alpha1
 kind: ApiInstance
 metadata:
-  name: pdg-fallback
+  name: pdg-a2d
 spec:
   address: http://0.0.0.0:8081
   services:
-    upstream:
-      address: http://backend.mock
+    mcp:  # A2D MCP server 'Purview Data Guard Test Server'
+      address: https://www.a2d-ai.com
       routes:
-        - config:
-            destinationPath: /
+        - rules:
+            - path: /mcp(/.*)
+          config:
+            destinationPath: /api/platform/e3d798ee-6ecb-4554-9a52-cec56c155eae
+    a2a03:  # A2D agent 'Purview Data Guard Test Agent v0.3'
+      address: https://www.a2d-ai.com
+      routes:
+        - rules:
+            - path: /a2a03(/.*)
+          config:
+            destinationPath: /api/platform/2101c746-d86b-4a6d-8d32-6bb137a47446/a2a
+    a2a10:  # A2D agent 'Purview Data Guard Test Agent v1.0'
+      address: https://www.a2d-ai.com
+      routes:
+        - rules:
+            - path: /a2a10(/.*)
+          config:
+            destinationPath: /api/platform/dad345d6-a9cc-4743-b642-9295f4467e66/a2a
+    llm:  # A2D LLM mock 'Purview Data Guard Test LLM' (streaming)
+      address: https://www.a2d-ai.com
+      routes:
+        - rules:
+            - path: /llm(/.*)
+          config:
+            destinationPath: /api/platform/9f538510-bd24-4b34-89fa-9a922315bce6/llm/v1
+    llmjson:  # A2D REST mock chat endpoint (JSON completions)
+      address: https://www.a2d-ai.com
+      routes:
+        - rules:
+            - path: /llmjson(/.*)
+          config:
+            destinationPath: /api/platform/285da8e7-1e9f-4be2-bfda-16ee9f1b749e/api/v1
   policies:
     - policyRef:
-        name: purview-data-guard-flex-v0-1
-      config: &pdg
+        name: purview-data-guard-flex-v1-0
+      config:
         tenantId: "11111111-2222-3333-4444-555555555555"
         clientId: "gw-client"
         clientSecret: "s3cr3t"
-        tokenService: "http://login.mock"
-        graphService: "http://graph.mock"
-        purviewService: "http://purview.mock"
+        tokenService: "https://www.a2d-ai.com/api/platform/285da8e7-1e9f-4be2-bfda-16ee9f1b749e/api"
+        graphService: "https://www.a2d-ai.com/api/platform/285da8e7-1e9f-4be2-bfda-16ee9f1b749e/api"
+        purviewService: "https://www.a2d-ai.com/api/platform/285da8e7-1e9f-4be2-bfda-16ee9f1b749e/api"
         protectedAppId: "00000000-aaaa-bbbb-cccc-000000000001"
         protectedAppName: "Altura demo agent"
         fallbackUserId: "99999999-8888-7777-6666-555555555555"
-        failureMode: closed
-        timeoutMs: 1500
+        failureMode: "closed"
+        timeoutMs: 3000
         hashKey: "local-demo-key"
         assetMappings:
-          - tool: get_customer
-            typeName: azure_sql_table
+          - tool: "get_customer"
+            typeName: "azure_sql_table"
             qualifiedName: "mssql://sql.contoso.example/crm/dbo/customers"
-          - tool: get_recipe
-            typeName: azure_sql_table
+          - tool: "get_recipe"
+            typeName: "azure_sql_table"
             qualifiedName: "mssql://sql.contoso.example/crm/dbo/customers"
         maskRules:
           - classification: "MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER"
-            action: last4
+            action: "last4"
           - classification: "MICROSOFT.FINANCIAL.*"
             action: "null"
           - classification: "MICROSOFT.PERSONAL.EMAIL"
-            action: hash
+            action: "hash"
           - classification: "ALTURA.TRADE_SECRET"
-            action: block
+            action: "block"
+        cacheStore: "remote"
 ---
-# Instance B (8082): JWT Validation (HS256) BEFORE the policy -> end-user oid from the token.
+# Shared Storage for cacheStore: remote (scopes + classifications shared across replicas; tokens stay local)
 apiVersion: gateway.mulesoft.com/v1alpha1
-kind: ApiInstance
+kind: Configuration
 metadata:
-  name: pdg-jwt
+  name: shared-storage
 spec:
-  address: http://0.0.0.0:8082
-  services:
-    upstream:
-      address: http://backend.mock
-      routes:
-        - config:
-            destinationPath: /
-  policies:
-    - policyRef:
-        name: jwt-validation-flex
-      config:
-        jwtOrigin: httpBearerAuthenticationHeader
-        signingMethod: hmac
-        signingKeyLength: 256
-        jwtKeyOrigin: text
-        textKey: "local-playground-hmac-key-32-bytes!!"
-        skipClientIdValidation: true
-        validateAudClaim: false
-        mandatoryExpClaim: false
-        mandatoryNbfClaim: false
-        validateCustomClaim: false
-    - policyRef:
-        name: purview-data-guard-flex-v0-1
-      config:
-        tenantId: "11111111-2222-3333-4444-555555555555"
-        clientId: "gw-client"
-        clientSecret: "s3cr3t"
-        tokenService: "http://login.mock"
-        graphService: "http://graph.mock"
-        protectedAppId: "00000000-aaaa-bbbb-cccc-000000000001"
-        failureMode: closed
-        inspectResponses: true
+  sharedStorage:
+    redis:
+      address: redis:6379
+      username: ""
+      password: ""
+      DB: 0

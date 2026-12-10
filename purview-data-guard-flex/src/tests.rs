@@ -682,17 +682,21 @@ mod tests {
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
     }
 
-    // R08 — masked tool: SSE requested by the client is rewritten to JSON; SSE from upstream is blocked
+    // R08 — masked tool: the client's Accept is kept (MCP servers may 406 a JSON-only Accept);
+    // the SSE answer is masked in place, never streamed unmasked. forceJsonResponses still rewrites.
     #[test]
     fn r08_masked_tool_never_streams_unmasked() {
         let sse = format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{IBAN}\"}}]}}}}\n\n");
         let up = Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "text/event-stream").with_body(sse)));
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})).with_header("accept", "application/json, text/event-stream"));
-        assert_eq!(up.next().unwrap().header("accept"), Some("application/json"));
+        assert_eq!(up.next().unwrap().header("accept"), Some("application/json, text/event-stream"));
         let out = String::from_utf8_lossy(r.body()).to_string();
         assert!(!out.contains(IBAN), "unmasked stream must not pass");
         assert!(out.starts_with("event: message\ndata: ") && out.contains(crate::mask::WITHHELD), "SSE answer is masked in place: {out}");
+        let (mut t2, _m2) = tester(base_cfg(json!({"forceJsonResponses": true})), Rc::clone(&up), Scenario::default());
+        t2.request(call("get_customer", json!({"id":"1"})).with_header("accept", "application/json, text/event-stream"));
+        assert_eq!(up.next().unwrap().header("accept"), Some("application/json"), "opt-in rewrite");
     }
 
     // R09 — tool-name case variant still hits the mapping
@@ -1015,5 +1019,159 @@ mod tests {
             "contentActivities": m2.rec.borrow().activities.clone(),
         });
         std::fs::write(&out, serde_json::to_string_pretty(&dump).unwrap()).unwrap();
+    }
+
+    // ---------------- 2026-12-10: Tommaso review checklist (Rule 3) ----------------
+
+    // T2a — binary REST upload: headers-only path, no Purview call, forwarded untouched
+    #[test]
+    fn t2a_binary_upload_not_buffered_no_purview_call() {
+        let up = upstream(&json!({"ok":true}));
+        let (mut t, m) = tester(base_cfg(json!({"assetMappings":[]})), Rc::clone(&up), Scenario::default());
+        let req = UnitHttpRequest::post()
+            .with_path("/files/upload")
+            .with_header("content-type", "multipart/form-data; boundary=xyz")
+            .with_body(b"--xyz\r\nContent-Disposition: form-data; name=f\r\n\r\nCH9300762011623852957\r\n--xyz--".to_vec())
+            .with_authentication_data(auth(json!({"oid": OID})));
+        let r = t.request(req);
+        assert_eq!(r.status_code(), 200);
+        assert!(up.next().is_some(), "binary REST upload must be forwarded");
+        let rec = m.rec.borrow();
+        assert_eq!(rec.process.len(), 0, "no processContent for a body that was never buffered");
+    }
+
+    // T2b — binary body on an MCP route: uninspectable, rejected without buffering (415)
+    #[test]
+    fn t2b_binary_body_on_mcp_rejected() {
+        let up = upstream(&json!({}));
+        let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
+        let req = UnitHttpRequest::post()
+            .with_path("/mcp")
+            .with_header("content-type", "application/octet-stream")
+            .with_header("mcp-protocol-version", "2025-06-18")
+            .with_body(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_payment","arguments":{"iban":IBAN}}}).to_string())
+            .with_authentication_data(auth(json!({"oid": OID})));
+        let r = t.request(req);
+        assert_eq!(r.status_code(), 415);
+        assert!(up.next().is_none(), "upstream must NOT be called");
+        assert_eq!(m.rec.borrow().scopes, 0);
+        assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
+    }
+
+    // T2b' — same with protocol auto and no MCP headers: the /mcp path still counts as MCP
+    #[test]
+    fn t2b2_binary_body_on_mcp_path_without_headers_rejected() {
+        let up = upstream(&json!({}));
+        let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
+        let req = UnitHttpRequest::post()
+            .with_path("/api/mcp/")
+            .with_header("content-type", "application/x-protobuf")
+            .with_body(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}".to_vec())
+            .with_authentication_data(auth(json!({"oid": OID})));
+        let r = t.request(req);
+        assert_eq!(r.status_code(), 415);
+        assert!(up.next().is_none());
+    }
+
+    // T2c — the body gate decision table
+    #[test]
+    fn t2c_body_gate_classification() {
+        use crate::{classify_body, BodyGate};
+        assert_eq!(classify_body(Some("application/json"), Some(10), 1024, true), BodyGate::Buffer);
+        assert_eq!(classify_body(Some("application/vnd.api+json; charset=utf-8"), None, 1024, true), BodyGate::Buffer);
+        assert_eq!(classify_body(Some("text/plain"), Some(10), 1024, true), BodyGate::Buffer, "JSON under text/plain stays inspected (A18)");
+        assert_eq!(classify_body(None, Some(10), 1024, true), BodyGate::Buffer, "a missing content-type cannot skip inspection");
+        assert_eq!(classify_body(Some("multipart/form-data; boundary=x"), Some(10), 1024, true), BodyGate::NonJson);
+        assert_eq!(classify_body(Some("application/octet-stream"), None, 1024, true), BodyGate::NonJson);
+        assert_eq!(classify_body(Some("image/png"), Some(5_000_000), 1024, true), BodyGate::NonJson);
+        assert_eq!(classify_body(Some("application/json"), Some(5_000), 1024, true), BodyGate::TooLarge);
+        assert_eq!(classify_body(Some("application/json"), Some(5_000), 1024, false), BodyGate::Buffer, "truncate mode still buffers");
+    }
+
+    // T3a — A2A v0.3 tasks/* without an a2a-version header is detected by method
+    #[test]
+    fn t3a_a2a_v03_detected_by_method_without_header() {
+        use crate::proto::{detect, Proto, ReqInfo};
+        for m in ["message/send", "message/stream", "tasks/get", "tasks/cancel", "agent/getAuthenticatedExtendedCard"] {
+            let b = json!({"jsonrpc":"2.0","id":1,"method":m,"params":{}});
+            let info = ReqInfo { path: "/", mcp_header: false, a2a_header: false, body: Some(&b) };
+            assert_eq!(detect("auto", &info), Proto::A2a, "{m}");
+        }
+    }
+
+    // T3b — A2A v1.0 PascalCase methods are detected; SendMessage is blocked as JSON-RPC error
+    #[test]
+    fn t3b_a2a_v10_detected_and_blocked() {
+        use crate::proto::{detect, Proto, ReqInfo};
+        for m in ["SendMessage", "SendStreamingMessage", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "GetExtendedAgentCard"] {
+            let b = json!({"jsonrpc":"2.0","id":1,"method":m,"params":{}});
+            let info = ReqInfo { path: "/", mcp_header: false, a2a_header: false, body: Some(&b) };
+            assert_eq!(detect("auto", &info), Proto::A2a, "{m}");
+        }
+        let up = upstream(&json!({}));
+        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
+        let req = UnitHttpRequest::post()
+            .with_path("/")
+            .with_header("content-type", "application/json")
+            .with_body(json!({"jsonrpc":"2.0","id":"v1","method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"m1","parts":[{"text":format!("IBAN {IBAN}")}]}}}).to_string())
+            .with_authentication_data(auth(json!({"oid": OID})));
+        let r = t.request(req);
+        let b = body(&r);
+        assert_eq!(b["id"], "v1");
+        assert_eq!(b["error"]["code"], -32010);
+        assert!(up.next().is_none());
+    }
+
+    // T8 — cacheStore=remote without Shared Storage: remote errors count as a miss, nothing breaks,
+    // and the per-replica L1 cache still serves repeat calls
+    #[test]
+    fn t8_remote_cache_without_shared_storage_is_safe() {
+        let up = upstream(&mcp_result(&json!({"ok":1})));
+        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false,"assetMappings":[],"cacheStore":"remote"})), Rc::clone(&up), Scenario::default());
+        for _ in 0..3 {
+            let r = t.request(call("search_docs", json!({"q":"x"})));
+            assert_eq!(r.status_code(), 200);
+        }
+        let rec = m.rec.borrow();
+        assert_eq!(rec.scopes, 1, "L1 still caches the scope");
+        assert_eq!(rec.process.len(), 3);
+    }
+
+    // T8b — cacheStore=remote still blocks (a storage error never weakens enforcement)
+    #[test]
+    fn t8b_remote_cache_still_blocks() {
+        let up = upstream(&json!({}));
+        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let (mut t, _m) = tester(base_cfg(json!({"cacheStore":"remote"})), Rc::clone(&up), scen);
+        let r = t.request(call("send_payment", json!({"iban": IBAN})));
+        assert_eq!(body(&r)["result"]["isError"], true);
+        assert!(up.next().is_none());
+    }
+
+    // T1 — Policy Violations only on real enforcement: allowed, masked and audit-mode calls raise none
+    #[test]
+    fn t1_violation_only_on_block() {
+        let ok = json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"fine"}]}});
+        let (mut t, _m) = tester(base_cfg(json!({})), upstream(&ok), Scenario::default());
+        let r = t.request(call("search_docs", json!({"q": "x"})));
+        assert_eq!(r.status_code(), 200);
+        assert!(r.violation().is_none(), "allowed call must not raise a violation");
+
+        let rows = json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":format!("[{{\"iban\":\"{IBAN}\",\"region\":\"CH\"}}]")}]}});
+        let (mut t, _m) = tester(base_cfg(json!({})), upstream(&rows), Scenario::default());
+        let r = t.request(call("get_customer", json!({"id": "1"})));
+        assert!(!String::from_utf8_lossy(r.body()).contains(IBAN), "masked");
+        assert!(r.violation().is_none(), "masked call must not raise a violation");
+
+        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let (mut t, _m) = tester(base_cfg(json!({"mode": "audit"})), upstream(&ok), scen.clone());
+        let r = t.request(call("send_payment", json!({"iban": IBAN})));
+        assert!(r.violation().is_none(), "audit mode (would-block) must not raise a violation");
+
+        let (mut t, _m) = tester(base_cfg(json!({})), upstream(&ok), scen);
+        let r = t.request(call("send_payment", json!({"iban": IBAN})));
+        assert_eq!(body(&r)["result"]["isError"], true);
+        assert!(r.violation().is_some(), "a real block raises exactly the violation");
     }
 }

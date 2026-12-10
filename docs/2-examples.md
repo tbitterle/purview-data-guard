@@ -39,7 +39,7 @@ maskRules:
   - { classification: "MICROSOFT.FINANCIAL.*",    action: "null" }
   - { classification: "MICROSOFT.PERSONAL.EMAIL", action: hash }
 ```
-The classifications can come from a Purview export, the OneLake catalog or Informatica CDGC. Keep them in source control and review them like code.
+The classifications can be exported from Purview, the OneLake catalog or Informatica CDGC. They are a static list you maintain; a live CDGC adapter is planned, not implemented. Keep them in source control and review them like code.
 
 ## 3. Pilot first: audit mode
 ```yaml
@@ -67,3 +67,20 @@ A blocked prompt returns HTTP 403 `{"error":{"code":"content_blocked","type":"po
 exemptClientIds: ["breakglass-ops-client"]
 ```
 Every exempt call is logged at WARN level. Review these logs.
+
+## 7. Several gateway replicas: shared scope and classification cache
+```yaml
+cacheStore: remote
+scopeCacheTtlSeconds: 300
+classificationCacheTtlSeconds: 900
+```
+Needs Shared Storage (Redis) configured on the gateway. Replicas then share protection scopes and Data Map classifications, so N replicas don't multiply the `compute` and Data Map calls. Tokens stay in each replica's memory. If Redis is unreachable, the policy calls Graph again (cache miss); it never fails open because of the cache.
+
+## 8. A2A agent (v0.3 and v1.0)
+```yaml
+protocol: a2a
+inspectRequests: true
+inspectResponses: true
+classificationSource: none
+```
+Covers v0.3 (`message/send`, `tasks/*`) and v1.0 (`SendMessage`, `GetTask`, …) JSON-RPC. A blocked message returns JSON-RPC error `-32010` with a generic notice. The Agent Card (`/.well-known/agent-card.json`) is not inspected.

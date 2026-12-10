@@ -236,6 +236,7 @@ def main():
     ap.add_argument("--csdl", required=True)
     ap.add_argument("--payloads", required=True)
     ap.add_argument("--json-out")
+    ap.add_argument("--a2d-mock", help="export of the A2D REST mock scenarios (a2d-purview-mock.json)")
     a = ap.parse_args()
     m = Model(a.csdl)
     c = Checker(m)
@@ -257,6 +258,27 @@ def main():
         c.value(r, rt_pc, f"standin.processContent.{name}", nullable=False)
     c.value(SCOPES, rt_sc, "standin.compute.value", nullable=False)
     counts["standin"] = 4
+    if a.a2d_mock:
+        with open(a.a2d_mock) as f:
+            mock = json.load(f)
+        n = 0
+        for ep in mock["endpoints"]:
+            for sc in ep["scenarios"]:
+                if sc["statusCode"] != 200:
+                    continue
+                try:
+                    body = json.loads(sc["body"])
+                except ValueError:
+                    continue  # deliberate garbage scenario (fail-closed test)
+                where = f"a2d.{ep['path'].rsplit('/', 1)[-1]}.{sc['name']}"
+                if ep["path"].endswith("/processContent"):
+                    c.value(body, rt_pc, where, nullable=False)
+                elif ep["path"].endswith("/compute"):
+                    c.value(body.get("value"), rt_sc, where, nullable=False)
+                else:
+                    continue
+                n += 1
+        counts["a2d"] = n
     # Mutation self-test: every known-bad variant must be rejected, or the check is meaningless.
     mutations = self_test(m, d)
     counts["mutations"] = len(mutations)

@@ -145,6 +145,17 @@ spec:
       default: 900
       minimum: 0
       maximum: 86400
+    cacheStore:
+      type: string
+      description: >-
+        Where protection scopes and column classifications are cached. 'local' (default)
+        keeps them in each gateway replica's memory, so every replica calls
+        protectionScopes/compute once per user and TTL. 'remote' also stores them in the
+        gateway's remote DataStorage (Shared Storage must be configured on the gateway), so
+        replicas share one result and a 'modified' scope state is invalidated for all of
+        them. Entra tokens always stay local. A remote storage error counts as a cache miss.
+      enum: [local, remote]
+      default: local
     maxInspectBytes:
       type: integer
       description: >-
@@ -183,9 +194,11 @@ spec:
     forceJsonResponses:
       type: boolean
       description: >-
-        MCP only. Rewrites the request Accept header to application/json so that
-        Streamable HTTP servers answer with an inspectable JSON body instead of SSE.
-        Test this against your MCP server first.
+        MCP only, opt-in. Rewrites the request Accept header to application/json so that
+        Streamable HTTP servers answer with plain JSON instead of SSE. Not needed for
+        masking: SSE answers to a JSON-RPC call are parsed and masked per event, and an
+        unparseable stream is blocked. Spec-strict MCP servers answer 406 to a JSON-only
+        Accept, so test this against your MCP server first.
       default: false
     protocol:
       type: string

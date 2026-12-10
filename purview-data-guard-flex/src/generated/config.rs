@@ -36,6 +36,8 @@ pub struct Config {
     pub audit_without_scope: Option<bool>,
     #[serde(alias = "blockMessage")]
     pub block_message: Option<String>,
+    #[serde(alias = "cacheStore")]
+    pub cache_store: Option<String>,
     #[serde(alias = "classificationCacheTtlSeconds")]
     pub classification_cache_ttl_seconds: Option<i64>,
     #[serde(alias = "classificationSource")]

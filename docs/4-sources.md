@@ -1,6 +1,6 @@
 # Sources and contract basis
 
-The policy is built against **public Microsoft sources only**. No Microsoft code is copied. The reference client was read to cross-check the wire contract, and the policy is an independent Rust implementation. Last verified: **2026-12-09**.
+The policy is built against **public Microsoft sources only**. No Microsoft code is copied. The reference client was read to cross-check the wire contract, and the policy is an independent Rust implementation. Last verified: **2026-12-10**.
 
 ## 1. Wire contract (authoritative)
 | Source | What we take from it | How it's enforced here |
@@ -26,6 +26,9 @@ The policy is built against **public Microsoft sources only**. No Microsoft code
 ## 5. Test tooling and environments (no tenant needed for CI)
 - **Dev Proxy** (Microsoft, open source) can simulate Graph throttling and errors in front of the real Graph URLs, using the `microsoft-graph-rate-limiting` preset. It is planned for the v0.2 Retry-After / circuit-breaker work: https://learn.microsoft.com/en-us/microsoft-cloud/dev/dev-proxy/overview
 - **Microsoft 365 Developer Program E5 sandbox.** It has the same licensing and capabilities as Microsoft 365 E5, lasts 90 days and needs a billing account; pay-as-you-go Purview for non-Microsoft apps needs an Azure subscription. Eligible: Visual Studio Pro/Enterprise subscribers, ISV Success/MAICPP partners, and Premier/Unified Support customers via their CSAM. It is not covered by the EU Data Boundary. https://learn.microsoft.com/en-us/office/developer-program/microsoft-365-developer-program-faq
+
+- **A2D mocks (integration tests, 2026-12-10).** Every upstream and every Microsoft endpoint the policy calls is an A2D mock in the integration runs: an A2D REST mock for Entra token, Graph (`compute`, `processContent`, `contentActivities`) and the Purview Data Map, with marker scenarios for allow, DLP block, 429, 500, HTML and slow answers; plus A2D MCP, A2A v0.3 / v1.0 and LLM mocks as upstreams. The CSDL check (section 1) stays the authority for the wire contract.
+- **Graph permissions** are taken from the permissions table of each API page in section 2 (least privileged: `ProtectionScopes.Compute.User`, `Content.Process.User`, `ContentActivity.Write`; checked 2026-12-10).
 
 ## 6. Contract decisions
 Where the sources disagree, or the reference client makes a choice, this is what the policy does:

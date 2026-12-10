@@ -16,6 +16,7 @@ An Omni Gateway policy that calls **Microsoft Purview at runtime** for every gov
 | Placement | After JWT Validation / Client ID Enforcement; for MCP, after MCP Support |
 | Microsoft APIs | Graph v1.0 `protectionScopes/compute`, `processContent`, `contentActivities` (GA); optional Purview Data Map Atlas v2 `2023-09-01`, which is retiring (end of support 2027-11-12) |
 | Fail mode | `closed` by default. An invalid config returns 503. |
+| State | Per-replica cache by default; `cacheStore: remote` shares scopes + classifications via Shared Storage (Redis); tokens stay local |
 
 ## Layout
 ```
@@ -27,7 +28,7 @@ docs/                           overview, configuration, examples, faq, sources 
 ## Build and test
 ```sh
 cd purview-data-guard-definition && make build && make release-local
-cd ../purview-data-guard-flex && cargo test            # 82 unit + pdk-unit lifecycle/red-team/Graph-contract tests
+cd ../purview-data-guard-flex && cargo test            # 91 unit + pdk-unit lifecycle/red-team/Graph-contract tests
 cargo test --release p01 -- --ignored --nocapture      # performance probe
 make build                                             # wasm + implementation package
 anypoint-cli-v4 pdk install-policy --target ./playground/config/custom-policies --path target/purview_data_guard/implementation/
@@ -36,13 +37,17 @@ anypoint-cli-v4 pdk install-policy --target ./playground/config/custom-policies 
 #   docker run --rm --entrypoint flexctl -u $UID -v "$PWD/playground/config":/registration mulesoft/flex-gateway \
 #     registration create --client-id=<connected app> --client-secret=<secret> --organization=<org> \
 #     --environment=<env> --connected=false --output-directory=/registration <gateway-name>
-docker compose -f playground/docker-compose.yaml up -d # gateway + Entra/Graph/Purview/MCP stand-in
-python3 -I playground/e2e/run_e2e.py --target local     # E2E, negative, bypass and brute-force suite
+docker compose -f playground/docker-compose.yaml up -d # local gateway + Redis (Shared Storage for cacheStore: remote)
+python3 -I playground/e2e/run_a2d.py --target local --port 8081   # 29-case MCP / A2A v0.3+v1.0 / LLM suite
+# Every upstream and every Microsoft endpoint is an A2D mock (see playground/config/api.yaml):
+# MCP server, A2A v0.3 and v1.0 agents, LLM, and a REST mock for Entra token / Graph / Purview Data Map
+# with marker scenarios (BLOCKME, FAIL500, RATE429, GARBAGE, SLOWME). Proof = UPSTREAM_SAW_* markers.
 
-# Graph v1.0 contract check (public CSDL, no tenant): outbound bodies + stand-in responses
+# Graph v1.0 contract check (public CSDL, no tenant): outbound bodies + the A2D mock's Graph answers
 curl -s -o /tmp/graph-v1.xml 'https://graph.microsoft.com/v1.0/$metadata'
 PDG_DUMP=$PWD/playground/contract/policy-payloads.json cargo test dump_contract -- --ignored
-python3 -I playground/contract/graph_contract.py --csdl /tmp/graph-v1.xml --payloads playground/contract/policy-payloads.json
+python3 -I playground/contract/graph_contract.py --csdl /tmp/graph-v1.xml --payloads playground/contract/policy-payloads.json \
+  --a2d-mock playground/contract/a2d-purview-mock.json
 ```
 
 ## Sources

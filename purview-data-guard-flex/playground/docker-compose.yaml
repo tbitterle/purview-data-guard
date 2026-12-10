@@ -1,24 +1,14 @@
 # Copyright 2026 The purview-data-guard authors. Licensed under Apache-2.0.
-# Local Omni (Flex) Gateway in local mode + a stdlib mock for Entra / Graph / Purview Data Map / MCP upstream.
+# Local Omni (Flex) Gateway in local mode + Redis for Shared Storage. Upstreams and Graph/Purview are A2D mocks (see config/api.yaml).
+name: pdg-playground
 services:
   local-flex:
     image: mulesoft/flex-gateway:latest
     platform: linux/amd64
     ports:
       - 8081:8081
-      - 8082:8082
     volumes:
       - ./config:/usr/local/share/mulesoft/flex-gateway/conf.d/
-    networks: [pdg]
-  mock:
-    image: python:3.12-alpine
-    command: ["python", "-u", "/mock/mock.py"]
-    volumes:
-      - ./mock:/mock:ro
-    ports:
-      - 9080:80
-    networks:
-      pdg:
-        aliases: [login.mock, graph.mock, purview.mock, backend.mock]
-networks:
-  pdg: {}
+    depends_on: [redis]
+  redis:
+    image: redis:7-alpine

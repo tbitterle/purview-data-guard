@@ -1,11 +1,15 @@
 # Configuration
 
 ## Microsoft side (one-time)
-1. **Register an Entra app for the gateway.** Grant these **application** permissions with admin consent:
-   - `ProtectionScopes.Compute.All`
-   - `Content.Process.All`
-   - `ContentActivity.Write`
-   - Only if you use the Data Map: Purview Data Map *Data Reader* on the collection that holds the mapped assets.
+1. **Register an Entra app for the gateway.** Grant these Microsoft Graph **application** permissions with admin consent. They are the least-privileged ones listed in each API's permissions table on Microsoft Learn:
+
+   | Graph call | Least privileged (application) | Higher, only if you must |
+   |---|---|---|
+   | `protectionScopes/compute` | `ProtectionScopes.Compute.User` | `ProtectionScopes.Compute.All` |
+   | `processContent` | `Content.Process.User` | `Content.Process.All` |
+   | `contentActivities` | `ContentActivity.Write` | none |
+
+   Only if you use the Data Map: Purview Data Map *Data Reader* on the collection that holds the mapped assets. Links: see **Sources** in the FAQ tab.
 2. **Identify the governed AI app or agent.** Its Entra app ID becomes `protectedAppId`, the *policy location* that Purview DLP for AI rules target.
 3. **Create the DLP rules.** Microsoft documents DLP rules for Entra-registered AI apps through **PowerShell only** (`New-DlpComplianceRule`), and at the time of writing they block prompts on sensitive information types. Also enable a DSPM for AI collection policy ("capture interactions for enterprise AI apps") so that interactions show up in Audit and DSPM for AI.
 4. **Licensing.** Microsoft 365 E5 (or Purview suite) plus **Purview pay-as-you-go** on an Azure subscription for non-Microsoft AI apps, metered per prompt and response. Check current rates with your Microsoft account team.
@@ -14,6 +18,17 @@ All Graph calls use v1.0 endpoints that have been GA since 2025-07-01:
 - `POST /users/{oid}/dataSecurityAndGovernance/protectionScopes/compute`
 - `POST /users/{oid}/dataSecurityAndGovernance/processContent`
 - `POST /users/{oid}/dataSecurityAndGovernance/activities/contentActivities`
+
+## Credentials and tokens
+- **Flow:** OAuth 2.0 client credentials. The policy posts to `{tokenService}/{tenantId}/oauth2/v2.0/token` with scope `https://graph.microsoft.com/.default`, and, for Data Map lookups only, a second token with scope `https://purview.azure.net/.default`.
+- **Storage:** `clientSecret` and `hashKey` are `security:sensitive` fields. API Manager stores them as secrets and never shows them again; in Local Mode use a secret reference. They are never logged.
+- **Caching:** access tokens live only in the replica's in-memory cache (at most 8 entries). They are refreshed 120 s before expiry, a token with `expires_in` of 180 s or less is not cached, and tokens are **never** written to remote Shared Storage.
+- **Failure:** a failed token call counts as a Purview error and follows `failureMode` (closed by default).
+
+## Runtime and state
+- **Minimum runtime:** Omni/Flex Gateway **1.12.1** (the implementation is built with PDK 1.10 and `--min-runtime-version 1.12.1`). Tested on managed Omni Gateway 1.14.4 and on the local-mode image.
+- **Per replica (default `cacheStore: local`):** each replica keeps its own token, protection-scope and classification caches. Effect with N replicas: up to N times the `compute` and Data Map calls after a TTL expires; verdicts stay correct because `processContent` is never cached.
+- **Shared (`cacheStore: remote`):** protection scopes and classifications are shared across replicas through the gateway's **Shared Storage** (Redis), configured per [Shared Storage](https://docs.mulesoft.com/gateway/latest/flex-conn-shared-storage-config) (documented for self-managed Docker, Linux and Kubernetes gateways). A remote read or write error counts as a cache miss, so the policy calls Graph again; it never fails open because of the cache. Tokens stay local.
 
 ## Parameters
 
@@ -36,11 +51,12 @@ All Graph calls use v1.0 endpoints that have been GA since 2025-07-01:
 | `timeoutMs` | `1500` | Per outbound call. |
 | `scopeCacheTtlSeconds` | `300` | At most 3600. Microsoft recommends recomputing within 60 minutes, and `protectionScopeState: modified` invalidates the cache immediately. |
 | `classificationCacheTtlSeconds` | `900` | Data Map column classifications per asset. |
+| `cacheStore` | `local` | `local` (per replica) or `remote` (Shared Storage / Redis, for several replicas). See **Runtime and state**. |
 | `maxInspectBytes` / `oversizeContent` | `65536` / `block` | `block` (default) rejects text longer than the inspected window, so nobody can pad content past it. `truncate` sends only the first window to Purview with `isTruncated`. For LLM routes with long histories, raise `maxInspectBytes` instead of truncating. |
-| `maxBufferBytes` | `1048576` | Larger responses are uninspectable. |
+| `maxBufferBytes` | `1048576` | Bodies are buffered only when the headers say JSON (or `+json`, `text/*`) and the declared length is below this cap. Larger responses are uninspectable. On requests, a binary body (or a declared length above the cap) on an MCP, A2A or LLM route, or on a masked tool, is rejected (415 `uninspectable` / 413 `content-too-large`) without buffering; plain REST uploads pass headers-only. |
 | `uninspectableResponses` | `allow` | Covers compressed, oversize and non-JSON bodies, and SSE that doesn't answer a JSON-RPC request. JSON (including `+json` media types) and the SSE answer to a JSON-RPC POST (MCP Streamable HTTP, A2A streaming) are buffered and inspected per event. **Tools with masking configured always fail closed**, also on 4xx/5xx bodies. |
-| `forceJsonResponses` | `false` | Rewrites MCP `Accept` to JSON. It is always applied for masked tools. |
-| `protocol` | `auto` | `mcp`, `a2a`, `llm` or `http`. Pin it in production. |
+| `forceJsonResponses` | `false` | Opt-in. Rewrites the MCP `Accept` header to `application/json` only. Not needed for masking: an SSE answer to a JSON-RPC call is parsed and masked per event, and an unparseable stream is blocked. Spec-strict MCP servers answer 406 to a JSON-only `Accept`, so test it first. |
+| `protocol` | `auto` | `mcp`, `a2a`, `llm` or `http`. `auto` detects MCP and A2A (v0.3 `message/*`, `tasks/*`; v1.0 `SendMessage`, `GetTask`, … ) from the JSON-RPC method, the `mcp-protocol-version` / `mcp-session-id` / `a2a-version` headers or the path, and LLM from `/chat/completions`, `/responses` or a `model` + `messages` body. A binary body is never peeked, so for binary-capable A2A routes without a header, pin `protocol`. Pin it in production. |
 | `blockMessage` / `mcpBlockStyle` | | The agent-readable notice; `toolResult` or `jsonRpcError`. |
 | `classificationSource` | `purviewDataMap` | `static` or `none`. See the Data Map retirement note in the overview. |
 | `assetMappings` | `[]` | Tool (or `/path` prefix) mapped to an Atlas `typeName` + `qualifiedName`. |
@@ -50,6 +66,9 @@ All Graph calls use v1.0 endpoints that have been GA since 2025-07-01:
 | `maskRules` | `[]` | Classification pattern (exact match, or a prefix ending in `*`) and an action: `null`, `redact`, `last4`, `hash`, `remove` or `block`. The first matching rule wins, and the strictest action wins per field. |
 | `hashKey` | (empty) | Secret for the `hash` action, which produces stable tokens that can't be reversed by brute force. |
 | `exemptClientIds` | `[]` | Authenticated client IDs that bypass the policy (logged at WARN). |
+
+## Policy violations and log volume
+Policy Violation events are raised **only when the policy blocks** (DLP block, classified-data block, fail-closed error, uninspectable or oversize body, malformed request). Allowed, masked, audit-mode and no-scope calls raise none, so the violation count equals the number of blocks. There is no setting to turn on violations for forwarded calls. The evidence log below writes one line per governed call (INFO; WARN for `error-open`, `uninspected` and `exempt`).
 
 ## Evidence log
 Each governed call writes one line in the form `[purview-data-guard] {direction, protocol, operation, outcome, clientId, userRef, identitySource, maskedFields, detail, correlationId}`.

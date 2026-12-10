@@ -32,6 +32,21 @@ pub struct ReqInfo<'a> {
 }
 
 /// Detect the payload shape. An explicit `protocol` config always wins over 'auto'.
+/// A2A JSON-RPC methods: v0.3 (`message/*`, `tasks/*`, `agent/getAuthenticatedExtendedCard`) and
+/// v1.0 (PascalCase, e.g. `SendMessage`, `GetTask`). Rule T3: detected by method, not only by
+/// the `a2a-version` header, so legacy v0.3 clients without the header are recognised too.
+pub fn is_a2a_method(method: &str) -> bool {
+    method.starts_with("message/")
+        || method.starts_with("tasks/")
+        || method == "agent/getAuthenticatedExtendedCard"
+        || matches!(
+            method,
+            "SendMessage" | "SendStreamingMessage" | "GetTask" | "ListTasks" | "CancelTask" | "SubscribeToTask"
+                | "CreateTaskPushNotificationConfig" | "GetTaskPushNotificationConfig"
+                | "ListTaskPushNotificationConfig" | "DeleteTaskPushNotificationConfig" | "GetExtendedAgentCard"
+        )
+}
+
 pub fn detect(configured: &str, r: &ReqInfo) -> Proto {
     match configured {
         "mcp" => return Proto::Mcp,
@@ -45,7 +60,7 @@ pub fn detect(configured: &str, r: &ReqInfo) -> Proto {
     if r.mcp_header || (is_rpc && (method.starts_with("tools/") || method.starts_with("resources/") || method.starts_with("prompts/") || method == "initialize")) {
         return Proto::Mcp;
     }
-    if r.a2a_header || (is_rpc && (method.starts_with("message/") || method.starts_with("tasks/") || method == "SendMessage" || method == "SendStreamingMessage")) {
+    if r.a2a_header || (is_rpc && is_a2a_method(method)) {
         return Proto::A2a;
     }
     if r.body.map_or(false, |b| b.get("messages").map_or(false, Value::is_array) && b.get("model").is_some())

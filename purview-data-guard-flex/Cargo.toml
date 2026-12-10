@@ -2,14 +2,14 @@
 # Community policy (p4a). Not a MuleSoft product; not supported by MuleSoft or Microsoft.
 [package]
 name = "purview_data_guard"
-version = "0.1.0"
+version = "1.0.0"
 rust-version = "1.89.0"
 edition = "2021"
 resolver = "2"
 
 [package.metadata.anypoint]
 group_id = "00000000-0000-0000-0000-000000000000"
-definition_asset_id = { name = "purview-data-guard", version = "0.1.0" }
+definition_asset_id = { name = "purview-data-guard", version = "1.0.0" }
 implementation_asset_id = "purview-data-guard-flex"
 
 [dependencies]

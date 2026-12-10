@@ -1,0 +1,76 @@
+{
+ "_note": "Export of the A2D REST mock 'altura-pdg-purview-mock' (285da8e7-1e9f-4be2-bfda-16ee9f1b749e), Graph scenarios only, 2026-12-10. graph_contract.py --a2d-mock validates every 200 JSON answer against the Graph v1.0 CSDL. Non-200 / non-JSON scenarios are deliberate error cases (fail-closed tests) and are skipped.",
+ "endpoints": [
+  {
+   "path": "/v1.0/users/{oid}/dataSecurityAndGovernance/processContent",
+   "scenarios": [
+    {
+     "name": "slow",
+     "statusCode": 200,
+     "marker": "SLOWME",
+     "delay": 3000,
+     "body": "{\"protectionScopeState\": \"notModified\", \"policyActions\": [], \"processingErrors\": []}"
+    },
+    {
+     "name": "fail500",
+     "statusCode": 500,
+     "marker": "FAIL500",
+     "body": "{\"error\":{\"code\":\"generalException\"}}"
+    },
+    {
+     "name": "rate429",
+     "statusCode": 429,
+     "marker": "RATE429",
+     "body": "{\"error\":{\"code\":\"TooManyRequests\"}}"
+    },
+    {
+     "name": "garbage",
+     "statusCode": 200,
+     "marker": "GARBAGE",
+     "body": "<html>oops</html>"
+    },
+    {
+     "name": "block",
+     "statusCode": 200,
+     "marker": "BLOCKME",
+     "body": "{\"protectionScopeState\": \"notModified\", \"processingErrors\": [], \"policyActions\": [{\"@odata.type\": \"#microsoft.graph.restrictAccessAction\", \"action\": \"restrictAccess\", \"restrictionAction\": \"block\"}]}"
+    },
+    {
+     "name": "allow",
+     "statusCode": 200,
+     "body": "{\"protectionScopeState\": \"notModified\", \"policyActions\": [], \"processingErrors\": []}"
+    }
+   ]
+  },
+  {
+   "path": "/v1.0/users/{oid}/dataSecurityAndGovernance/protectionScopes/compute",
+   "scenarios": [
+    {
+     "name": "noscope-user",
+     "statusCode": 200,
+     "body": "{\"value\":[]}"
+    },
+    {
+     "name": "scopes-503-user",
+     "statusCode": 503,
+     "body": "{\"error\":{\"code\":\"serviceUnavailable\"}}"
+    },
+    {
+     "name": "inline-scope",
+     "statusCode": 200,
+     "body": "{\"value\": [{\"activities\": \"uploadText,downloadText\", \"executionMode\": \"evaluateInline\", \"locations\": [{\"@odata.type\": \"#microsoft.graph.policyLocationApplication\", \"value\": \"00000000-aaaa-bbbb-cccc-000000000001\"}], \"policyActions\": []}]}"
+    }
+   ]
+  },
+  {
+   "path": "/v1.0/users/{oid}/dataSecurityAndGovernance/activities/contentActivities",
+   "scenarios": [
+    {
+     "name": "created",
+     "statusCode": 201,
+     "body": "{\"id\":\"act-1\"}"
+    }
+   ]
+  }
+ ]
+}
