@@ -46,6 +46,8 @@ pub struct Config {
     pub client_id: String,
     #[serde(alias = "clientSecret")]
     pub client_secret: String,
+    #[serde(alias = "defaultClassifiedAction")]
+    pub default_classified_action: Option<String>,
     #[serde(alias = "exemptClientIds")]
     pub exempt_client_ids: Option<Vec<String>>,
     #[serde(alias = "failureMode")]

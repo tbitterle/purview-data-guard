@@ -37,7 +37,7 @@ All Graph calls use v1.0 endpoints that have been GA since 2025-07-01:
 | `tenantId` | (required) | Entra tenant GUID. Validated at load time. |
 | `clientId` / `clientSecret` | (required) | Gateway app registration. The secret is sensitive. |
 | `tokenService` / `graphService` | Global cloud | Override for US Gov L4/L5. 21Vianet is not supported by Microsoft. |
-| `graphApiVersion` | `v1.0` | `beta` only for testing. |
+| `graphApiVersion` | `v1.0` | GA only. `beta` is not accepted (from 1.0.1). |
 | `purviewService` | (empty) | Purview account endpoint for Data Map lookups. |
 | `protectedAppId` | (required) | Entra app ID of the governed AI app (DLP policy location). |
 | `protectedAppName` / `protectedAppVersion` | | Shown in Purview audit / DSPM for AI. |
@@ -63,9 +63,26 @@ All Graph calls use v1.0 endpoints that have been GA since 2025-07-01:
 | `staticClassifications` | `[]` | Tool, field and classification triples. |
 | `unmappedFields` | `auto` | Masked tools only. `redact` nulls every scalar field whose key is not a known catalog column (classified or not), so renamed or aliased columns can't carry classified values out. `auto` means `redact` with the Data Map (full column list known) and `allow` with static classifications. |
 | `unstructuredText` | `withhold` | Masked tools only. Non-JSON MCP text blocks and JSON-RPC `error.message` text are replaced with a notice. |
+| `defaultClassifiedAction` | `redact` | (1.0.1) Action for a classified column that **no mask rule matches**, for example a classification type Purview adds later (`MICROSOFT.HEALTH.*`). `redact` masks it, so new types fail safe. `null`, `last4`, `hash`, `remove`, `block` work as in `maskRules`. `allow` keeps the 1.0.0 behaviour (such a column passes through to the DLP check only). The strictest action wins where a column has several classifications. A matching rule always wins over the default. Applies with `classificationSource` `purviewDataMap` or `static`. |
 | `maskRules` | `[]` | Classification pattern (exact match, or a prefix ending in `*`) and an action: `null`, `redact`, `last4`, `hash`, `remove` or `block`. The first matching rule wins, and the strictest action wins per field. |
 | `hashKey` | (empty) | Secret for the `hash` action, which produces stable tokens that can't be reversed by brute force. |
 | `exemptClientIds` | `[]` | Authenticated client IDs that bypass the policy (logged at WARN). |
+
+## Three layers: what is live and what is static
+
+| Layer | What it is | How fresh |
+|---|---|---|
+| 1. DLP verdict | `protectionScopes/compute` + `processContent` on the prompt and on the (masked) result. Allow or block, decided by your Purview DLP for AI rules. | **Live** on every governed call. Only the scope list is cached (`scopeCacheTtlSeconds`, 300 s default; a `modified` state invalidates it at once). |
+| 2. Column classifications | Which column of an asset carries which classification, read from the Data Map. | **Live but cached**: `classificationCacheTtlSeconds` (900 s default). A new classification in Purview reaches the gateway within that window, no redeploy. |
+| 3. Mappings and rules | `assetMappings`, `staticClassifications`, `maskRules`, `defaultClassifiedAction`. | **Static**: they live in this policy's configuration and change only when you edit it. |
+
+**DLP vs masking.** Purview's runtime API answers allow or block for the text it is shown; it never returns "mask this field". Masking is the gateway's job and works per column: classification (layer 2) + rule (layer 3). A value Purview would block as a whole is stopped by layer 1. A column whose classification no rule covers used to pass through to layer 1 only; with `defaultClassifiedAction` (default `redact`) it is masked by default.
+
+## Loud configuration errors (1.0.1)
+- An invalid configuration still fails **closed** with a generic 503. It is now never silent: one `config_invalid` log line at start-up (`mode: fail-closed`, plus `field` and `reason` per issue, never the configured value) and `x-p4a-config-error: <field>[,<field>]` on the 503.
+- A value that is out of range or not in its enum (`timeoutMs`, cache TTLs, byte caps, `mode`, `failureMode`, `protocol`, `defaultClassifiedAction`, ...) does not stop the policy: the documented default or the nearest limit is used, one `config_invalid` line with `mode: normalised` is logged, and the same header is added to every response. A valid configuration never carries the header.
+- Rules are named by index, for example `maskRules[1].action`. Empty lists are meaningful (no rules, no bypass) and are not replaced by a default.
+- The API Manager form enforces enums, ranges and the GUID patterns of `tenantId` and `fallbackUserId`; the policy repeats the checks, so a bulk apply through the API is covered as well.
 
 ## Policy violations and log volume
 Policy Violation events are raised **only when the policy blocks** (DLP block, classified-data block, fail-closed error, uninspectable or oversize body, malformed request). Allowed, masked, audit-mode and no-scope calls raise none, so the violation count equals the number of blocks. There is no setting to turn on violations for forwarded calls. The evidence log below writes one line per governed call (INFO; WARN for `error-open`, `uninspected` and `exempt`).

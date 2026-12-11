@@ -1,5 +1,20 @@
 # FAQ and see also
 
+**What if Purview adds a new classification type?**
+With `defaultClassifiedAction: redact` (default from 1.0.1) any classified column that no `maskRules` entry matches is redacted, so a new type such as `MICROSOFT.HEALTH.*` fails safe. The classification is picked up from the Data Map within `classificationCacheTtlSeconds` (900 s default). Set `allow` to keep the 1.0.0 pass-through. See *Three layers* in the Configuration tab.
+
+**What is live and what is static?**
+DLP verdicts are live on every call (the protection-scope list is cached, 300 s). Column classifications are live but cached (900 s). Mappings, static classifications and mask rules only change when you edit the policy.
+
+**Why does DLP block a whole result, but masking works per field?**
+Purview's runtime API returns allow or block for the text it sees, never a field-level mask. Field masking is done by the gateway from the column classification and your rule. Masking runs first, so Purview evaluates what the agent will actually see.
+
+**What does a bad configuration look like?**
+Invalid: a generic 503, one `config_invalid` log line and `x-p4a-config-error: <field>`. Out of range or out of enum: the policy runs with the default or nearest limit and reports the field the same way. Values are never logged.
+
+**Why don't I see every log line in Log Search?**
+Log Search is a convenient view. On config reloads, forwarding on managed GW stopped twice in our tests and resumed after Apply changes. For audit, use Telemetry Exporter / SIEM; Policy Violations in Monitoring stayed reliable.
+
 **Does Purview do the masking?**
 No. Purview's runtime API (`processContent`) returns only policy actions (block = `blockAccess`, or `restrictAccess` with `restrictionAction: block`) or nothing. It doesn't return the matched sensitive types or their positions. The policy masks fields from column classifications (Purview Data Map or a static list) and lets Purview decide allow or block on what remains.
 

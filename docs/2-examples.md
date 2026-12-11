@@ -28,6 +28,17 @@ A `tools/call get_customer` returns rows, and the agent receives:
 ```
 Purview `processContent(downloadText)` evaluates this masked result. Purview audit records the interaction under the user's `oid` and the protected app.
 
+A new Purview classification type (for example `MICROSOFT.HEALTH.DIAGNOSIS`) needs no config change: with the default `defaultClassifiedAction: redact` the column is masked as soon as the classification cache refreshes (up to `classificationCacheTtlSeconds`).
+
+### Catch-all: new classifications are masked, known ones keep their own action
+```yaml
+defaultClassifiedAction: redact      # default since 1.0.1; every classified column without a rule is redacted
+maskRules:
+  - { classification: "MICROSOFT.FINANCIAL.*", action: "null" }
+  - { classification: "MICROSOFT.HEALTH.*",    action: remove }   # optional: give a family its own action
+```
+To keep the 1.0.0 behaviour (unmatched classified columns pass through), set `defaultClassifiedAction: allow`. Equivalent explicit form: a last rule `{ classification: "*", action: redact }`.
+
 ## 2. Without the Data Map (retirement-proof): static classifications
 ```yaml
 classificationSource: static

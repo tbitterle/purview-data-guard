@@ -28,7 +28,7 @@ docs/                           overview, configuration, examples, faq, sources 
 ## Build and test
 ```sh
 cd purview-data-guard-definition && make build && make release-local
-cd ../purview-data-guard-flex && cargo test            # 91 unit + pdk-unit lifecycle/red-team/Graph-contract tests
+cd ../purview-data-guard-flex && cargo test            # 104 unit + pdk-unit lifecycle/red-team/Graph-contract tests
 cargo test --release p01 -- --ignored --nocapture      # performance probe
 make build                                             # wasm + implementation package
 anypoint-cli-v4 pdk install-policy --target ./playground/config/custom-policies --path target/purview_data_guard/implementation/
@@ -49,6 +49,10 @@ PDG_DUMP=$PWD/playground/contract/policy-payloads.json cargo test dump_contract 
 python3 -I playground/contract/graph_contract.py --csdl /tmp/graph-v1.xml --payloads playground/contract/policy-payloads.json \
   --a2d-mock playground/contract/a2d-purview-mock.json
 ```
+
+## Changes
+- **1.0.1** (2026-12-11): `defaultClassifiedAction` (default `redact`; `allow` = 1.0.0 behaviour) so a classified column without a mask rule is masked; loud configuration errors (`config_invalid` log line + `x-p4a-config-error` header, values never logged); `graphApiVersion` is GA-only (`beta` removed); GUID patterns on `tenantId` / `fallbackUserId`; docs: the three layers (DLP live / classifications cached / rules static), catch-all example, shared Log Search FAQ note; clippy/fmt clean.
+- **1.0.0** (2026-12-10): Tommaso review fixes T1-T9, remote cache.
 
 ## Sources
 Built only on public Microsoft sources: the Graph v1.0 CSDL (`$metadata`) as the authoritative contract, the Microsoft Learn API reference, and the Microsoft Agent Framework Purview middleware as the reference client. The LiteLLM Purview guardrail is credited as prior art. See [docs/4-sources.md](docs/4-sources.md), including how source conflicts were resolved.

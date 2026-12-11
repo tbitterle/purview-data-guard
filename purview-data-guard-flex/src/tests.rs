@@ -1740,4 +1740,280 @@ mod tests {
             "a real block raises exactly the violation"
         );
     }
+
+    // ---- 1.0.1: defaultClassifiedAction (F8) and loud configuration errors (X4) ----
+
+    const CFG_ERR: &str = "x-p4a-config-error";
+
+    /// Atlas answer with a classification type no mask rule covers (a new Purview type).
+    fn health_atlas() -> Value {
+        json!({"entity":{"typeName":"azure_sql_table","attributes":{"qualifiedName":"mssql://db/dbo/customers"}},"referredEntities":{
+            "c1":{"typeName":"azure_sql_column","attributes":{"name":"iban"},"classifications":[{"typeName":"MICROSOFT.FINANCIAL.EU.IBAN"}]},
+            "c2":{"typeName":"azure_sql_column","attributes":{"name":"diagnosis"},"classifications":[{"typeName":"MICROSOFT.HEALTH.DIAGNOSIS"}]},
+            "c3":{"typeName":"azure_sql_column","attributes":{"name":"region"},"classifications":[]}}})
+    }
+
+    fn masked_text(cfg_extra: Value) -> String {
+        let rows = json!([{"iban": IBAN, "diagnosis": "F32.1 depressive episode", "region": "CH"}]);
+        let (mut t, _m) = tester(
+            base_cfg(cfg_extra),
+            upstream(&mcp_result(&rows)),
+            Scenario {
+                atlas: health_atlas(),
+                ..Default::default()
+            },
+        );
+        let r = t.request(call("get_customer", json!({"id":"1"})));
+        String::from_utf8_lossy(r.body()).to_string()
+    }
+
+    // t50 - F8: an unknown classification (HEALTH.*) is masked by default (redact)
+    #[test]
+    fn t50_unmatched_classification_redacted_by_default() {
+        let txt = masked_text(json!({}));
+        assert!(!txt.contains("depressive"), "{txt}");
+        assert!(txt.contains("REDACTED"), "{txt}");
+        assert!(txt.contains("CH"), "unclassified column untouched: {txt}");
+    }
+
+    // t51 - 'allow' keeps the 1.0.0 behaviour (pass through), the explicit opt-out
+    #[test]
+    fn t51_allow_keeps_1_0_0_behaviour() {
+        let txt = masked_text(json!({"defaultClassifiedAction": "allow"}));
+        assert!(txt.contains("depressive"), "{txt}");
+        assert!(!txt.contains(IBAN), "ruled column still masked: {txt}");
+    }
+
+    // t52 - other default actions work and a matching rule still wins over the default
+    #[test]
+    fn t52_default_action_variants_and_rule_precedence() {
+        let t = masked_text(json!({"defaultClassifiedAction": "null"}));
+        assert!(t.contains("\\\"diagnosis\\\":null"), "{t}");
+        // the IBAN rule (null) is not weakened by a weaker default
+        let t = masked_text(json!({"defaultClassifiedAction": "last4"}));
+        assert!(t.contains("\\\"iban\\\":null"), "{t}");
+        assert!(!t.contains("depressive episode"), "{t}");
+        // a rule for the new type wins over the default
+        let t = masked_text(json!({
+            "defaultClassifiedAction": "redact",
+            "maskRules": [{"classification":"MICROSOFT.HEALTH.*","action":"remove"},
+                          {"classification":"MICROSOFT.FINANCIAL.*","action":"null"}]
+        }));
+        assert!(!t.contains("diagnosis"), "removed: {t}");
+    }
+
+    // t53 - a catch-all rule and the default agree; strictest action wins for a multi-class column
+    #[test]
+    fn t53_strictest_wins_with_default() {
+        use crate::mask::{resolve, Action, ColumnClasses, Rule};
+        let mut cols = ColumnClasses::new();
+        cols.insert("x".into(), vec!["KNOWN.A".into(), "NEW.UNKNOWN".into()]);
+        let rules = vec![Rule {
+            pattern: "KNOWN.A".into(),
+            action: Action::Last4,
+        }];
+        // without a default the unknown class is ignored (1.0.0)
+        assert_eq!(resolve(&cols, &rules, None)["x"].0, Action::Last4);
+        // with 'redact' the stricter default wins over the weak rule
+        assert_eq!(
+            resolve(&cols, &rules, Some(&Action::Redact))["x"],
+            (Action::Redact, "NEW.UNKNOWN".to_string())
+        );
+        // a weaker default never weakens a stricter rule
+        let strict = vec![Rule {
+            pattern: "KNOWN.A".into(),
+            action: Action::Remove,
+        }];
+        assert_eq!(
+            resolve(&cols, &strict, Some(&Action::Last4))["x"].0,
+            Action::Remove
+        );
+    }
+
+    // t54 - static classifications get the default too
+    #[test]
+    fn t54_static_source_uses_default() {
+        let rows = json!([{"ssn": "756.1234.5678.97", "region": "CH"}]);
+        let cfg = base_cfg(json!({
+            "classificationSource": "static", "assetMappings": [],
+            "staticClassifications": [{"tool":"get_customer","field":"ssn","classification":"CUSTOM.NEW_TYPE"}]
+        }));
+        let (mut t, _m) = tester(cfg, upstream(&mcp_result(&rows)), Scenario::default());
+        let r = t.request(call("get_customer", json!({"id":"1"})));
+        let txt = String::from_utf8_lossy(r.body()).to_string();
+        assert!(!txt.contains("756.1234"), "{txt}");
+    }
+
+    // t55 - invalid default value: reported, redact is used
+    #[test]
+    fn t55_invalid_default_reported_and_redact() {
+        let rows = json!([{"iban": IBAN, "diagnosis": "F32.1 depressive episode", "region": "CH"}]);
+        let (mut t, _m) = tester(
+            base_cfg(json!({"defaultClassifiedAction": "mask-it"})),
+            upstream(&mcp_result(&rows)),
+            Scenario {
+                atlas: health_atlas(),
+                ..Default::default()
+            },
+        );
+        let r = t.request(call("get_customer", json!({"id":"1"})));
+        assert_eq!(r.header(CFG_ERR), Some("defaultClassifiedAction"));
+        assert!(!String::from_utf8_lossy(r.body()).contains("depressive"));
+    }
+
+    // t56 - fail-closed 503 on invalid config names the field in a header and one log line
+    #[test]
+    fn t56_invalid_config_503_header_and_log_line() {
+        let up = upstream(&json!({}));
+        let (mut t, _m) = tester(
+            base_cfg(json!({"tenantId": "SECRET-NOT-A-GUID"})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
+        let r = t.request(call("search_docs", json!({"q":"x"})));
+        assert_eq!(r.status_code(), 503);
+        assert_eq!(r.header(CFG_ERR), Some("tenantId"));
+        assert!(up.next().is_none());
+        let logs = t.logs();
+        assert!(
+            logs.iter().any(|l| l.contains("config_invalid")
+                && l.contains("tenantId")
+                && l.contains("fail-closed")),
+            "{logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|l| l.contains("SECRET-NOT-A-GUID")),
+            "the configured value must never be logged"
+        );
+        assert!(!String::from_utf8_lossy(r.body()).contains("tenantId"));
+    }
+
+    // t57 - bad mask rule action / empty classification: field names the rule index
+    #[test]
+    fn t57_bad_mask_rule_names_index() {
+        let (mut t, _m) = tester(
+            base_cfg(json!({"maskRules": [
+                {"classification":"A.*","action":"redact"},
+                {"classification":"B.*","action":"scramble"}]})),
+            upstream(&json!({})),
+            Scenario::default(),
+        );
+        let r = t.request(call("search_docs", json!({"q":"x"})));
+        assert_eq!(r.status_code(), 503);
+        assert_eq!(r.header(CFG_ERR), Some("maskRules[1].action"));
+        let (mut t, _m) = tester(
+            base_cfg(json!({"maskRules": [{"classification":" ","action":"redact"}]})),
+            upstream(&json!({})),
+            Scenario::default(),
+        );
+        let r = t.request(call("search_docs", json!({"q":"x"})));
+        assert_eq!(r.header(CFG_ERR), Some("maskRules[0].classification"));
+    }
+
+    // t58 - graphApiVersion beta is no longer accepted (GA only)
+    #[test]
+    fn t58_graph_beta_rejected() {
+        let (mut t, _m) = tester(
+            base_cfg(json!({"graphApiVersion": "beta"})),
+            upstream(&json!({})),
+            Scenario::default(),
+        );
+        let r = t.request(call("search_docs", json!({"q":"x"})));
+        assert_eq!(r.status_code(), 503);
+        assert_eq!(r.header(CFG_ERR), Some("graphApiVersion"));
+    }
+
+    // t59 - out-of-range / out-of-enum values: running, normalised, header on forwarded responses
+    #[test]
+    fn t59_normalised_values_reported_on_responses() {
+        let up = upstream(&json!({"jsonrpc":"2.0","id":42,"result":{"tools":[]}}));
+        let (mut t, _m) = tester(
+            base_cfg(
+                json!({"timeoutMs": 5, "failureMode": "maybe", "protocol": "soap",
+                            "maxInspectBytes": 1, "mode": "enforcee"}),
+            ),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
+        let list = UnitHttpRequest::post()
+            .with_path("/mcp")
+            .with_header("content-type", "application/json")
+            .with_header("mcp-protocol-version", "2025-06-18")
+            .with_body(json!({"jsonrpc":"2.0","id":42,"method":"tools/list"}).to_string())
+            .with_authentication_data(auth(json!({"oid": OID})));
+        let r = t.request(list);
+        assert_eq!(r.status_code(), 200);
+        let h = r.header(CFG_ERR).expect("header on a forwarded response");
+        for f in [
+            "timeoutMs",
+            "failureMode",
+            "protocol",
+            "maxInspectBytes",
+            "mode",
+        ] {
+            assert!(h.split(',').any(|x| x == f), "{f} missing in {h}");
+        }
+        assert!(t
+            .logs()
+            .iter()
+            .any(|l| l.contains("config_invalid") && l.contains("normalised")));
+        // unknown enum values fall back to the safe default (enforce, closed)
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({"mode": "enforcee", "failureMode": "maybe"})),
+            upstream(&json!({})),
+            Scenario {
+                scopes_status: 500,
+                ..Default::default()
+            },
+        );
+        let r2 = t2.request(call("search_docs", json!({"q":"x"})));
+        assert_ne!(r2.status_code(), 0);
+        assert_eq!(body(&r2)["result"]["isError"], true, "fail closed");
+    }
+
+    // t60 - a valid configuration never carries the header; empty optional strings are defaults
+    #[test]
+    fn t60_valid_config_has_no_header() {
+        let up = upstream(&mcp_result(&json!([{"region":"CH"}])));
+        let (mut t, _m) = tester(
+            base_cfg(json!({"fallbackUserId": "", "defaultClassifiedAction": "", "protocol": ""})),
+            up,
+            Scenario::default(),
+        );
+        let r = t.request(call("get_customer", json!({"id":"1"})));
+        assert!(r.header(CFG_ERR).is_none());
+    }
+
+    // t61 - issue helpers
+    #[test]
+    fn t61_issue_helpers() {
+        use crate::{config_issue_line, issue_fields, ConfigIssue};
+        let v = vec![
+            ConfigIssue::new("a", "x"),
+            ConfigIssue::new("b", "y"),
+            ConfigIssue::new("a", "z"),
+        ];
+        assert_eq!(issue_fields(&v), "a,b");
+        let l = config_issue_line(&v, "normalised");
+        assert!(l.contains("config_invalid") && l.contains("normalised"));
+    }
+
+    // t62 - empty list fields are meaningful (no masking / no bypass), not replaced by a default
+    #[test]
+    fn t62_empty_lists_stay_empty() {
+        let rows = json!([{"iban": IBAN}]);
+        let (mut t, _m) = tester(
+            base_cfg(
+                json!({"maskRules": [], "exemptClientIds": [], "defaultClassifiedAction": "allow"}),
+            ),
+            upstream(&mcp_result(&rows)),
+            Scenario::default(),
+        );
+        let r = t.request(call("get_customer", json!({"id":"1"})));
+        assert!(
+            String::from_utf8_lossy(r.body()).contains(IBAN),
+            "no rules + allow = no masking"
+        );
+        assert!(r.header(CFG_ERR).is_none());
+    }
 }

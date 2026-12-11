@@ -20,6 +20,7 @@ spec:
     tenantId:
       type: string
       description: Microsoft Entra tenant ID (GUID) of the Purview tenant.
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     clientId:
       type: string
       description: >-
@@ -44,8 +45,8 @@ spec:
       default: https://graph.microsoft.com
     graphApiVersion:
       type: string
-      description: Graph API version segment for the Purview data security APIs.
-      enum: [v1.0, beta]
+      description: Graph API version segment for the Purview data security APIs (GA v1.0 only).
+      enum: [v1.0]
       default: v1.0
     purviewService:
       type: string
@@ -102,6 +103,7 @@ spec:
       description: >-
         Optional Entra object ID used when no end-user identity is present, e.g. an
         autonomous agent identity or a service account. Empty means apply failureMode.
+      pattern: '^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
       default: ""
     # ---- Behaviour ---------------------------------------------------------------------
     mode:
@@ -286,6 +288,17 @@ spec:
         column list is known) and 'allow' with static classifications.
       enum: [auto, allow, redact]
       default: auto
+    defaultClassifiedAction:
+      type: string
+      description: >-
+        What to do with a classified column that no mask rule matches, e.g. a classification
+        type Purview adds later (MICROSOFT.HEALTH.*). 'redact' (default) masks it, so new
+        classifications fail safe. 'null', 'last4', 'hash', 'remove' and 'block' work as in
+        maskRules. 'allow' keeps the 1.0.0 behaviour: the column is passed through unless a
+        rule matches. Where several classifications apply to one column, the strictest
+        action wins. Applies with classificationSource purviewDataMap or static.
+      enum: [redact, "null", last4, hash, remove, block, allow]
+      default: redact
     maskRules:
       type: array
       description: >-

@@ -21,6 +21,10 @@ Block replies never echo the blocked content and never name the classification t
 
 > **Community policy.** Published via p4a.ai and licensed under Apache-2.0. **Not a MuleSoft or Microsoft product, and not supported by either.** It is built on the GA PDK 1.10 and on documented Microsoft Graph and Purview APIs. Check the GA status of each Microsoft API in your tenant and cloud before production use.
 
+## What is new in 1.0.1
+- `defaultClassifiedAction` (default `redact`): classified columns without a matching mask rule are masked, so new Purview classification types fail safe. `allow` restores the 1.0.0 pass-through.
+- Loud configuration errors: a `config_invalid` log line and an `x-p4a-config-error` header name the field, never the value. `graphApiVersion: beta` is no longer accepted.
+
 ## When to use it
 - Your data-security team runs **Purview DLP / sensitivity labels** and wants the same rules on agents that call MCP tools, other agents or LLMs through Omni Gateway, including non-Microsoft agents and models.
 - You need **masking**, not just blocking, of classified fields in tool results (IBAN, card numbers, e-mail, trade secrets).

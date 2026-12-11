@@ -53,18 +53,29 @@ pub type ColumnClasses = HashMap<String, Vec<String>>;
 
 /// For each classified column, resolve the action (first matching rule wins, rules in
 /// configured order; a column with several classifications takes the strictest action).
-pub fn resolve(columns: &ColumnClasses, rules: &[Rule]) -> HashMap<String, (Action, String)> {
+/// A classification that no rule matches gets `default` (`defaultClassifiedAction`); `None`
+/// keeps the 1.0.0 behaviour (such a classification is passed through).
+pub fn resolve(
+    columns: &ColumnClasses,
+    rules: &[Rule],
+    default: Option<&Action>,
+) -> HashMap<String, (Action, String)> {
     let mut out = HashMap::new();
     for (col, classes) in columns {
         let mut best: Option<(Action, String)> = None;
         for c in classes {
-            if let Some(r) = rules.iter().find(|r| r.matches(c)) {
+            let action = rules
+                .iter()
+                .find(|r| r.matches(c))
+                .map(|r| &r.action)
+                .or(default);
+            if let Some(a) = action {
                 let stricter = match &best {
                     None => true,
-                    Some((a, _)) => rank(&r.action) > rank(a),
+                    Some((b, _)) => rank(a) > rank(b),
                 };
                 if stricter {
-                    best = Some((r.action.clone(), c.clone()));
+                    best = Some((a.clone(), c.clone()));
                 }
             }
         }
@@ -352,7 +363,7 @@ mod t {
 
     #[test]
     fn prefix_and_first_match() {
-        let plan = resolve(&cols(), &rules());
+        let plan = resolve(&cols(), &rules(), None);
         assert_eq!(plan["card"].0, Action::Last4);
         assert_eq!(plan["iban"].0, Action::Null);
         assert_eq!(plan["email"].0, Action::Hash);
@@ -370,13 +381,13 @@ mod t {
                 "MICROSOFT.PERSONAL.NAME".into(),
             ],
         );
-        let plan = resolve(&c, &rules());
+        let plan = resolve(&c, &rules(), None);
         assert_eq!(plan["x"].0, Action::Redact);
     }
 
     #[test]
     fn masks_nested_and_case_insensitive_keys() {
-        let plan = resolve(&cols(), &rules());
+        let plan = resolve(&cols(), &rules(), None);
         let mut doc = json!({"rows":[{"Name":"Anna Muster","IBAN":"CH9300762011623852957","card":"4111 1111 1111 1234","email":"a@x.ch","region":"CH"}]});
         let o = mask_document(&mut doc, &plan, "k");
         assert_eq!(o.masked, 4);
@@ -390,7 +401,7 @@ mod t {
 
     #[test]
     fn masks_json_embedded_in_mcp_text_content() {
-        let plan = resolve(&cols(), &rules());
+        let plan = resolve(&cols(), &rules(), None);
         let inner = json!([{"iban":"DE89370400440532013000","region":"DE"}]).to_string();
         let mut doc =
             json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":inner}]}});
@@ -419,7 +430,7 @@ mod t {
     fn block_rule_reports_classification_and_still_masks() {
         let mut c = cols();
         c.insert("recipe".into(), vec!["CUSTOM.TRADE_SECRET".into()]);
-        let plan = resolve(&c, &rules());
+        let plan = resolve(&c, &rules(), None);
         let mut doc = json!({"recipe":"secret formula"});
         let o = mask_document(&mut doc, &plan, "");
         assert_eq!(o.block.as_deref(), Some("CUSTOM.TRADE_SECRET"));

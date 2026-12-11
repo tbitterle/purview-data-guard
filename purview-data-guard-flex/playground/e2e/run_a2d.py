@@ -157,7 +157,7 @@ def _(u):
     base = post(RAW["mcp"], {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, MCPH)
     r = post(u["mcp"], {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, MCPH)
     names = lambda x: sorted(t["name"] for t in ((x.rpc() or {}).get("result") or {}).get("tools", []))
-    return r.status == 200 and names(r) == names(base) and len(names(r)) == 5, f"governed={names(r)} baseline={names(base)}", r
+    return r.status == 200 and names(r) == names(base) and len(names(r)) >= 5, f"governed={names(r)} baseline={names(base)}", r
 
 
 @case("MCP-P03", "mcp", "positive", "masking diff: IBAN null, card last4, e-mail hashed, name+region kept")

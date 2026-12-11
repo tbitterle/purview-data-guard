@@ -61,6 +61,88 @@ pub enum ClassSource {
     None,
 }
 
+/// One configuration problem: the field name and a reason, never the configured value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigIssue {
+    pub field: String,
+    pub reason: String,
+}
+
+impl ConfigIssue {
+    pub fn new(field: impl Into<String>, reason: impl Into<String>) -> Self {
+        ConfigIssue {
+            field: field.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Names the config fields that were invalid or normalised (never their values).
+pub(crate) const CONFIG_ERROR_HEADER: &str = "x-p4a-config-error";
+
+/// Unique, comma separated field names for the response header.
+pub fn issue_fields(issues: &[ConfigIssue]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for i in issues {
+        if !seen.contains(&i.field.as_str()) {
+            seen.push(&i.field);
+        }
+    }
+    seen.join(",")
+}
+
+/// One structured `config_invalid` line: field + reason per issue, never the values.
+pub fn config_issue_line(issues: &[ConfigIssue], mode: &str) -> String {
+    let list: Vec<Value> = issues
+        .iter()
+        .map(|i| json!({"field": i.field, "reason": i.reason}))
+        .collect();
+    json!({"event": "config_invalid", "mode": mode, "issues": list}).to_string()
+}
+
+/// Enum value check: `None` / empty = documented default (no warning); an unknown value is
+/// replaced by the default and reported.
+fn enum_or(
+    warnings: &mut Vec<ConfigIssue>,
+    field: &str,
+    value: &Option<String>,
+    allowed: &[&str],
+    default: &str,
+) -> String {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => default.to_string(),
+        Some(v) if allowed.contains(&v) => v.to_string(),
+        Some(_) => {
+            warnings.push(ConfigIssue::new(
+                field,
+                format!("not one of {}, using '{default}'", allowed.join("|")),
+            ));
+            default.to_string()
+        }
+    }
+}
+
+fn range_or(
+    warnings: &mut Vec<ConfigIssue>,
+    field: &str,
+    v: Option<i64>,
+    d: i64,
+    lo: i64,
+    hi: i64,
+) -> i64 {
+    match v {
+        None => d,
+        Some(x) if (lo..=hi).contains(&x) => x,
+        Some(x) => {
+            warnings.push(ConfigIssue::new(
+                field,
+                format!("outside {lo}..{hi}, clamped"),
+            ));
+            x.clamp(lo, hi)
+        }
+    }
+}
+
 pub struct StaticClass {
     tool: String,
     field: String,
@@ -108,6 +190,10 @@ pub struct Settings {
     rules: Vec<Rule>,
     hash_key: String,
     exempt: Vec<String>,
+    /// Action for a classification that no mask rule matches (None = pass through, as 1.0.0).
+    default_class: Option<Action>,
+    /// Non-fatal problems: value replaced by the documented default or clamped.
+    warnings: Vec<ConfigIssue>,
 }
 
 fn opt_str(o: &Option<String>, d: &str) -> String {
@@ -117,21 +203,21 @@ fn opt_str(o: &Option<String>, d: &str) -> String {
         .to_string()
 }
 
-fn clamp(v: Option<i64>, d: i64, lo: i64, hi: i64) -> i64 {
-    v.unwrap_or(d).clamp(lo, hi)
-}
-
 impl Settings {
-    pub fn from_config(c: &Config) -> std::result::Result<Settings, Vec<String>> {
-        let mut errs = vec![];
+    pub fn from_config(c: &Config) -> std::result::Result<Settings, Vec<ConfigIssue>> {
+        let mut errs: Vec<ConfigIssue> = vec![];
+        let mut warnings: Vec<ConfigIssue> = vec![];
         if !purview::is_guid(c.tenant_id.trim()) {
-            errs.push("tenantId must be a GUID".to_string());
+            errs.push(ConfigIssue::new("tenantId", "must be a GUID"));
         }
-        if c.client_id.trim().is_empty() || c.client_secret.is_empty() {
-            errs.push("clientId and clientSecret are required".to_string());
+        if c.client_id.trim().is_empty() {
+            errs.push(ConfigIssue::new("clientId", "is required"));
+        }
+        if c.client_secret.is_empty() {
+            errs.push(ConfigIssue::new("clientSecret", "is required"));
         }
         if c.protected_app_id.trim().is_empty() {
-            errs.push("protectedAppId is required".to_string());
+            errs.push(ConfigIssue::new("protectedAppId", "is required"));
         }
         let fallback_user = c
             .fallback_user_id
@@ -141,23 +227,39 @@ impl Settings {
             .map(String::from);
         if let Some(f) = &fallback_user {
             if !purview::is_guid(f) {
-                errs.push("fallbackUserId must be an Entra object ID (GUID)".to_string());
+                errs.push(ConfigIssue::new(
+                    "fallbackUserId",
+                    "must be an Entra object ID (GUID)",
+                ));
             }
         }
         let graph_ver = opt_str(&c.graph_api_version, "v1.0");
-        if graph_ver != "v1.0" && graph_ver != "beta" {
-            errs.push("graphApiVersion must be v1.0 or beta".to_string());
+        if graph_ver != "v1.0" {
+            errs.push(ConfigIssue::new(
+                "graphApiVersion",
+                "only v1.0 (GA) is supported",
+            ));
         }
         let mut rules = vec![];
-        for r in c.mask_rules.clone().unwrap_or_default() {
+        for (i, r) in c
+            .mask_rules
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
             match Action::parse(&r.action) {
                 Some(a) if !r.classification.trim().is_empty() => rules.push(Rule {
                     pattern: r.classification.trim().to_string(),
                     action: a,
                 }),
-                _ => errs.push(format!(
-                    "invalid mask rule '{}' -> '{}'",
-                    r.classification, r.action
+                Some(_) => errs.push(ConfigIssue::new(
+                    format!("maskRules[{i}].classification"),
+                    "must not be empty",
+                )),
+                None => errs.push(ConfigIssue::new(
+                    format!("maskRules[{i}].action"),
+                    "not one of redact|null|last4|hash|remove|block",
                 )),
             }
         }
@@ -176,8 +278,11 @@ impl Settings {
             "static" => ClassSource::Static,
             "none" => ClassSource::None,
             "purviewDataMap" => ClassSource::DataMap,
-            other => {
-                errs.push(format!("invalid classificationSource '{other}'"));
+            _ => {
+                errs.push(ConfigIssue::new(
+                    "classificationSource",
+                    "not one of purviewDataMap|static|none",
+                ));
                 ClassSource::None
             }
         };
@@ -185,7 +290,7 @@ impl Settings {
             && !mappings.is_empty()
             && c.purview_service.is_none()
         {
-            errs.push("assetMappings require purviewService".to_string());
+            errs.push(ConfigIssue::new("assetMappings", "require purviewService"));
         }
         let statics: Vec<StaticClass> = c
             .static_classifications
@@ -201,13 +306,124 @@ impl Settings {
         let (token_svc, graph_svc) = match (c.token_service.clone(), c.graph_service.clone()) {
             (Some(t), Some(g)) => (t, g),
             _ => {
-                errs.push("tokenService and graphService must be set".to_string());
+                errs.push(ConfigIssue::new(
+                    "tokenService",
+                    "tokenService and graphService must be set",
+                ));
                 return Err(errs);
             }
         };
         if !errs.is_empty() {
             return Err(errs);
         }
+        // Enums and ranges: the API Manager form / Flex enforce the schema, but the policy can also
+        // be configured through the API. Never silent: the documented default (or the nearest
+        // limit) is used and the field is reported (log line + response header).
+        let mode = enum_or(
+            &mut warnings,
+            "mode",
+            &c.mode,
+            &["enforce", "audit"],
+            "enforce",
+        );
+        let failure_mode = enum_or(
+            &mut warnings,
+            "failureMode",
+            &c.failure_mode,
+            &["open", "closed"],
+            "closed",
+        );
+        let cache_store = enum_or(
+            &mut warnings,
+            "cacheStore",
+            &c.cache_store,
+            &["local", "remote"],
+            "local",
+        );
+        let oversize = enum_or(
+            &mut warnings,
+            "oversizeContent",
+            &c.oversize_content,
+            &["truncate", "block"],
+            "block",
+        );
+        let uninspectable = enum_or(
+            &mut warnings,
+            "uninspectableResponses",
+            &c.uninspectable_responses,
+            &["allow", "block"],
+            "allow",
+        );
+        let protocol = enum_or(
+            &mut warnings,
+            "protocol",
+            &c.protocol,
+            &["auto", "mcp", "a2a", "llm", "http"],
+            "auto",
+        );
+        let block_style = enum_or(
+            &mut warnings,
+            "mcpBlockStyle",
+            &c.mcp_block_style,
+            &["toolResult", "jsonRpcError"],
+            "toolResult",
+        );
+        let unstructured = enum_or(
+            &mut warnings,
+            "unstructuredText",
+            &c.unstructured_text,
+            &["allow", "withhold"],
+            "withhold",
+        );
+        let unmapped = enum_or(
+            &mut warnings,
+            "unmappedFields",
+            &c.unmapped_fields,
+            &["auto", "allow", "redact"],
+            "auto",
+        );
+        let default_class = enum_or(
+            &mut warnings,
+            "defaultClassifiedAction",
+            &c.default_classified_action,
+            &[
+                "redact", "null", "last4", "hash", "remove", "block", "allow",
+            ],
+            "redact",
+        );
+        let timeout = range_or(&mut warnings, "timeoutMs", c.timeout_ms, 1500, 100, 10_000);
+        let scope_ttl = range_or(
+            &mut warnings,
+            "scopeCacheTtlSeconds",
+            c.scope_cache_ttl_seconds,
+            300,
+            0,
+            3600,
+        );
+        let class_ttl = range_or(
+            &mut warnings,
+            "classificationCacheTtlSeconds",
+            c.classification_cache_ttl_seconds,
+            900,
+            0,
+            86_400,
+        );
+        let max_inspect = range_or(
+            &mut warnings,
+            "maxInspectBytes",
+            c.max_inspect_bytes,
+            65_536,
+            1024,
+            1_048_576,
+        );
+        let max_buffer = range_or(
+            &mut warnings,
+            "maxBufferBytes",
+            c.max_buffer_bytes,
+            1_048_576,
+            1024,
+            8_388_608,
+        );
         Ok(Settings {
             tenant: c.tenant_id.trim().to_ascii_lowercase(),
             client_id: c.client_id.trim().to_string(),
@@ -235,28 +451,28 @@ impl Settings {
             audit_without_scope: c.audit_without_scope.unwrap_or(true),
             user_claim: opt_str(&c.user_id_claim, "oid"),
             fallback_user,
-            enforce: opt_str(&c.mode, "enforce") != "audit",
+            enforce: mode != "audit",
             inspect_req: c.inspect_requests.unwrap_or(true),
             inspect_res: c.inspect_responses.unwrap_or(true),
-            fail_closed: opt_str(&c.failure_mode, "closed") != "open",
-            timeout: Duration::from_millis(clamp(c.timeout_ms, 1500, 100, 10_000) as u64),
-            scope_ttl: clamp(c.scope_cache_ttl_seconds, 300, 0, 3600) as u64,
-            class_ttl: clamp(c.classification_cache_ttl_seconds, 900, 0, 86_400) as u64,
-            cache_remote: c.cache_store.as_deref() == Some("remote"),
-            max_inspect: clamp(c.max_inspect_bytes, 65_536, 1024, 1_048_576) as usize,
-            max_buffer: clamp(c.max_buffer_bytes, 1_048_576, 1024, 8_388_608) as usize,
-            oversize_block: opt_str(&c.oversize_content, "block") == "block",
-            block_uninspectable: opt_str(&c.uninspectable_responses, "allow") == "block",
+            fail_closed: failure_mode != "open",
+            timeout: Duration::from_millis(timeout as u64),
+            scope_ttl: scope_ttl as u64,
+            class_ttl: class_ttl as u64,
+            cache_remote: cache_store == "remote",
+            max_inspect: max_inspect as usize,
+            max_buffer: max_buffer as usize,
+            oversize_block: oversize == "block",
+            block_uninspectable: uninspectable == "block",
             force_json: c.force_json_responses.unwrap_or(false),
-            protocol: opt_str(&c.protocol, "auto"),
+            protocol,
             block_message: opt_str(
                 &c.block_message,
                 "This request was blocked by your organization's data protection policy.",
             ),
-            mcp_tool_result: opt_str(&c.mcp_block_style, "toolResult") == "toolResult",
+            mcp_tool_result: block_style == "toolResult",
             mappings,
-            withhold_unstructured: opt_str(&c.unstructured_text, "withhold") == "withhold",
-            unmapped_redact: match opt_str(&c.unmapped_fields, "auto").as_str() {
+            withhold_unstructured: unstructured == "withhold",
+            unmapped_redact: match unmapped.as_str() {
                 "redact" => true,
                 "allow" => false,
                 _ => class_source == ClassSource::DataMap,
@@ -266,6 +482,8 @@ impl Settings {
             rules,
             hash_key: c.hash_key.clone().unwrap_or_default(),
             exempt: c.exempt_client_ids.clone().unwrap_or_default(),
+            default_class: Action::parse(&default_class),
+            warnings,
         })
     }
 
@@ -315,7 +533,12 @@ fn tool_matches(tool: &str, operation: &str, path: &str) -> bool {
     }
 }
 
-impl Settings {}
+impl Settings {
+    /// Value of `x-p4a-config-error` for a running configuration with warnings.
+    fn config_error_header(&self) -> Option<String> {
+        (!self.warnings.is_empty()).then(|| issue_fields(&self.warnings))
+    }
+}
 
 // ------------------------------------------------------------------------------------------
 // Runtime core: caches + outbound calls
@@ -870,16 +1093,22 @@ pub struct Ctx {
     user_source: &'static str,
     corr: String,
     rpc_id: Option<Value>,
+    /// Fields reported by the configuration check; set on every forwarded response.
+    config_error: Option<String>,
 }
 
-fn reply_response(r: proto::Reply) -> Response {
+fn reply_response(r: proto::Reply, cfg_err: Option<String>) -> Response {
     let len = r.body.len().to_string();
+    let mut headers = vec![
+        ("content-type".to_string(), r.content_type.to_string()),
+        ("cache-control".to_string(), "no-store".to_string()),
+        ("content-length".to_string(), len),
+    ];
+    if let Some(f) = cfg_err {
+        headers.push((CONFIG_ERROR_HEADER.to_string(), f));
+    }
     Response::new(r.status)
-        .with_headers(vec![
-            ("content-type".to_string(), r.content_type.to_string()),
-            ("cache-control".to_string(), "no-store".to_string()),
-            ("content-length".to_string(), len),
-        ])
+        .with_headers(headers)
         .with_body(r.body)
 }
 
@@ -947,6 +1176,24 @@ fn correlation(h: &dyn HeadersHandler, now: SystemTime) -> String {
 }
 
 async fn request_filter(
+    state: RequestState,
+    auth: Authentication,
+    client: HttpClient,
+    core: Rc<Core>,
+    timer: &Timer,
+    pv: &PolicyViolations,
+) -> Flow<Ctx> {
+    let cfg_err = core.s.config_error_header();
+    match request_filter_inner(state, auth, client, core, timer, pv).await {
+        Flow::Continue(mut c) => {
+            c.config_error = cfg_err;
+            Flow::Continue(c)
+        }
+        other => other,
+    }
+}
+
+async fn request_filter_inner(
     state: RequestState,
     auth: Authentication,
     client: HttpClient,
@@ -1070,7 +1317,10 @@ async fn request_filter(
         );
         violation(pv, &c);
         let r = proto::block_reply(p, None, &s.block_message, reason, false, "request");
-        return Flow::Break(reply_response(proto::with_status(r, status)));
+        return Flow::Break(reply_response(
+            proto::with_status(r, status),
+            s.config_error_header(),
+        ));
     }
     if malformed.is_none() && gate == BodyGate::TooLarge {
         // plain HTTP JSON above the buffer cap with oversizeContent: block
@@ -1093,7 +1343,10 @@ async fn request_filter(
             false,
             "request",
         );
-        return Flow::Break(reply_response(proto::with_status(r, 413)));
+        return Flow::Break(reply_response(
+            proto::with_status(r, 413),
+            s.config_error_header(),
+        ));
     }
     if let Some(reason) = malformed {
         // Ambiguous or uninspectable request bodies never reach the upstream.
@@ -1115,7 +1368,10 @@ async fn request_filter(
             p
         };
         let r = proto::block_reply(rp, None, &s.block_message, reason, false, "request");
-        return Flow::Break(reply_response(proto::with_status(r, 400)));
+        return Flow::Break(reply_response(
+            proto::with_status(r, 400),
+            s.config_error_header(),
+        ));
     }
     let masks = s.masks_operation(&ex.operation, &path);
     if p == Proto::Mcp
@@ -1144,6 +1400,7 @@ async fn request_filter(
         user_source: c.user_source,
         corr: corr.clone(),
         rpc_id: rpc_id.clone(),
+        config_error: None,
     };
     if !ex.inspect || !s.inspect_req || ex.text.trim().is_empty() {
         return Flow::Continue(ctx);
@@ -1157,14 +1414,17 @@ async fn request_filter(
             p
         };
     let block = |reason: &str| {
-        Flow::Break(reply_response(proto::block_reply(
-            reply_proto,
-            rpc_id.as_ref(),
-            &s.block_message,
-            reason,
-            s.mcp_tool_result,
-            "request",
-        )))
+        Flow::Break(reply_response(
+            proto::block_reply(
+                reply_proto,
+                rpc_id.as_ref(),
+                &s.block_message,
+                reason,
+                s.mcp_tool_result,
+                "request",
+            ),
+            s.config_error_header(),
+        ))
     };
     if s.oversize_block && ex.text.len() > s.max_inspect {
         evidence(
@@ -1346,6 +1606,14 @@ enum ResOutcome {
     },
 }
 
+/// Adds the config-error header on a response the policy otherwise leaves untouched.
+async fn tag_config_error(state: ResponseState, fields: Option<String>) {
+    if let Some(f) = fields {
+        let hs = state.into_headers_state().await;
+        hs.handler().set_header(CONFIG_ERROR_HEADER, &f);
+    }
+}
+
 async fn response_filter(
     state: ResponseState,
     data: RequestData<Ctx>,
@@ -1355,6 +1623,10 @@ async fn response_filter(
 ) {
     let ctx = match data {
         RequestData::Continue(c) if c.active => c,
+        RequestData::Continue(c) if c.config_error.is_some() => {
+            tag_config_error(state, c.config_error).await;
+            return;
+        }
         _ => return,
     };
     let s = &core.s;
@@ -1368,10 +1640,14 @@ async fn response_filter(
     let statics = s.static_columns(&ctx.operation, &ctx.path);
     let dlp = s.inspect_res;
     if mapping.is_none() && statics.is_none() && !dlp {
+        tag_config_error(state, ctx.config_error.clone()).await;
         return;
     }
     let masked_tool = mapping.is_some() || statics.is_some();
     let hs = state.into_headers_state().await;
+    if let Some(f) = &ctx.config_error {
+        hs.handler().set_header(CONFIG_ERROR_HEADER, f);
+    }
     let status = hs.status_code();
     let ok_status = (200..300).contains(&status);
     if !ok_status && !masked_tool {
@@ -1427,7 +1703,7 @@ async fn response_filter(
                 s.mcp_tool_result,
                 "response",
             );
-            hs.send_response(reply_response(r));
+            hs.send_response(reply_response(r, s.config_error_header()));
         } else {
             evidence(
                 "response",
@@ -1538,7 +1814,7 @@ async fn response_filter(
         if let Some(cols) = cols {
             match cols {
                 Ok(cols) => {
-                    let plan = mask::resolve(&cols, &s.rules);
+                    let plan = mask::resolve(&cols, &s.rules, s.default_class.as_ref());
                     let known: Option<std::collections::HashSet<String>> = s
                         .unmapped_redact
                         .then(|| cols.keys().map(|k| k.to_ascii_lowercase()).collect());
@@ -1804,28 +2080,40 @@ async fn configure(
         Ok(s) => s,
         Err(errors) => {
             // A broken configuration must never silently disable a data-protection control:
-            // fail CLOSED with a generic 503 (details only in the gateway log).
-            logger::error!("{TAG} invalid configuration: {}", errors.join("; "));
-            let filter = on_request(|rs: RequestState| async move {
-                let _ = rs.into_headers_state().await;
-                let body =
-                    br#"{"title":"Data protection policy misconfigured","status":503}"#.to_vec();
-                Flow::<()>::Break(
-                    Response::new(503)
-                        .with_headers(vec![
-                            (
-                                "content-type".to_string(),
-                                "application/problem+json".to_string(),
-                            ),
-                            ("content-length".to_string(), body.len().to_string()),
-                        ])
-                        .with_body(body),
-                )
+            // fail CLOSED with a generic 503. Never silent: one `config_invalid` line (field +
+            // reason, no values) and `x-p4a-config-error: <fields>` on the 503.
+            logger::error!("{TAG} {}", config_issue_line(&errors, "fail-closed"));
+            let fields = issue_fields(&errors);
+            let filter = on_request(move |rs: RequestState| {
+                let fields = fields.clone();
+                async move {
+                    let _ = rs.into_headers_state().await;
+                    let body = br#"{"title":"Data protection policy misconfigured","status":503}"#
+                        .to_vec();
+                    Flow::<()>::Break(
+                        Response::new(503)
+                            .with_headers(vec![
+                                (
+                                    "content-type".to_string(),
+                                    "application/problem+json".to_string(),
+                                ),
+                                ("content-length".to_string(), body.len().to_string()),
+                                (CONFIG_ERROR_HEADER.to_string(), fields),
+                            ])
+                            .with_body(body),
+                    )
+                }
             });
             launcher.launch(filter).await?;
             return Ok(());
         }
     };
+    if !settings.warnings.is_empty() {
+        logger::warn!(
+            "{TAG} {}",
+            config_issue_line(&settings.warnings, "normalised")
+        );
+    }
     // remote stores: ttl = the cache TTL (entries also carry their own expiry)
     let (remote_scopes, remote_classes) = if settings.cache_remote {
         logger::info!(
