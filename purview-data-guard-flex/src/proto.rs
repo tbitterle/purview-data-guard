@@ -41,9 +41,17 @@ pub fn is_a2a_method(method: &str) -> bool {
         || method == "agent/getAuthenticatedExtendedCard"
         || matches!(
             method,
-            "SendMessage" | "SendStreamingMessage" | "GetTask" | "ListTasks" | "CancelTask" | "SubscribeToTask"
-                | "CreateTaskPushNotificationConfig" | "GetTaskPushNotificationConfig"
-                | "ListTaskPushNotificationConfig" | "DeleteTaskPushNotificationConfig" | "GetExtendedAgentCard"
+            "SendMessage"
+                | "SendStreamingMessage"
+                | "GetTask"
+                | "ListTasks"
+                | "CancelTask"
+                | "SubscribeToTask"
+                | "CreateTaskPushNotificationConfig"
+                | "GetTaskPushNotificationConfig"
+                | "ListTaskPushNotificationConfig"
+                | "DeleteTaskPushNotificationConfig"
+                | "GetExtendedAgentCard"
         )
 }
 
@@ -55,15 +63,26 @@ pub fn detect(configured: &str, r: &ReqInfo) -> Proto {
         "http" => return Proto::Http,
         _ => {}
     }
-    let method = r.body.and_then(|b| b.get("method")).and_then(Value::as_str).unwrap_or("");
+    let method = r
+        .body
+        .and_then(|b| b.get("method"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let is_rpc = r.body.and_then(|b| b.get("jsonrpc")).is_some();
-    if r.mcp_header || (is_rpc && (method.starts_with("tools/") || method.starts_with("resources/") || method.starts_with("prompts/") || method == "initialize")) {
+    if r.mcp_header
+        || (is_rpc
+            && (method.starts_with("tools/")
+                || method.starts_with("resources/")
+                || method.starts_with("prompts/")
+                || method == "initialize"))
+    {
         return Proto::Mcp;
     }
     if r.a2a_header || (is_rpc && is_a2a_method(method)) {
         return Proto::A2a;
     }
-    if r.body.map_or(false, |b| b.get("messages").map_or(false, Value::is_array) && b.get("model").is_some())
+    if r.body
+        .is_some_and(|b| b.get("messages").is_some_and(Value::is_array) && b.get("model").is_some())
         || r.path.ends_with("/chat/completions")
         || r.path.ends_with("/responses")
     {
@@ -130,7 +149,13 @@ fn a2a_parts(msg: &Value, out: &mut String) {
 pub fn extract_request(proto: Proto, path: &str, body: Option<&Value>) -> Extract {
     let b = match body {
         Some(b) => b,
-        None => return Extract { operation: path.to_string(), text: String::new(), inspect: false },
+        None => {
+            return Extract {
+                operation: path.to_string(),
+                text: String::new(),
+                inspect: false,
+            }
+        }
     };
     let mut text = String::new();
     match proto {
@@ -138,38 +163,82 @@ pub fn extract_request(proto: Proto, path: &str, body: Option<&Value>) -> Extrac
             let method = b.get("method").and_then(Value::as_str).unwrap_or("");
             match method {
                 "tools/call" => {
-                    let name = b.pointer("/params/name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = b
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     if let Some(args) = b.pointer("/params/arguments") {
                         flatten_strings(args, &mut text);
                     }
-                    Extract { operation: name, text, inspect: true }
+                    Extract {
+                        operation: name,
+                        text,
+                        inspect: true,
+                    }
                 }
                 "prompts/get" => {
-                    let name = b.pointer("/params/name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = b
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     if let Some(args) = b.pointer("/params/arguments") {
                         flatten_strings(args, &mut text);
                     }
-                    Extract { operation: format!("prompt:{name}"), text, inspect: true }
+                    Extract {
+                        operation: format!("prompt:{name}"),
+                        text,
+                        inspect: true,
+                    }
                 }
                 "resources/read" => {
-                    let uri = b.pointer("/params/uri").and_then(Value::as_str).unwrap_or("").to_string();
-                    Extract { operation: format!("resource:{uri}"), text, inspect: true }
+                    let uri = b
+                        .pointer("/params/uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Extract {
+                        operation: format!("resource:{uri}"),
+                        text,
+                        inspect: true,
+                    }
                 }
-                other => Extract { operation: other.to_string(), text, inspect: false },
+                other => Extract {
+                    operation: other.to_string(),
+                    text,
+                    inspect: false,
+                },
             }
         }
         Proto::A2a => {
-            let method = b.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+            let method = b
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if let Some(m) = b.pointer("/params/message") {
                 a2a_parts(m, &mut text);
             } else if let Some(m) = b.get("message") {
                 a2a_parts(m, &mut text); // HTTP+JSON binding
             }
             let inspect = !text.is_empty();
-            Extract { operation: if method.is_empty() { path.to_string() } else { method }, text, inspect }
+            Extract {
+                operation: if method.is_empty() {
+                    path.to_string()
+                } else {
+                    method
+                },
+                text,
+                inspect,
+            }
         }
         Proto::Llm => {
-            let model = b.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+            let model = b
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if let Some(msgs) = b.get("messages").and_then(Value::as_array) {
                 for m in msgs {
                     match m.get("content") {
@@ -184,12 +253,20 @@ pub fn extract_request(proto: Proto, path: &str, body: Option<&Value>) -> Extrac
             } else if let Some(input) = b.get("input") {
                 flatten_strings(input, &mut text); // Responses API
             }
-            Extract { operation: format!("model:{model}"), text, inspect: true }
+            Extract {
+                operation: format!("model:{model}"),
+                text,
+                inspect: true,
+            }
         }
         Proto::Http => {
             flatten_strings(b, &mut text);
             let inspect = !text.is_empty();
-            Extract { operation: path.to_string(), text, inspect }
+            Extract {
+                operation: path.to_string(),
+                text,
+                inspect,
+            }
         }
     }
 }
@@ -212,10 +289,15 @@ pub fn extract_response(proto: Proto, body: &Value) -> String {
                 flatten_strings(sc, &mut text);
             }
             if let Some(contents) = body.pointer("/result/contents").and_then(Value::as_array) {
-                contents.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).for_each(|t| push(&mut text, t));
+                contents
+                    .iter()
+                    .filter_map(|c| c.get("text").and_then(Value::as_str))
+                    .for_each(|t| push(&mut text, t));
             }
             if let Some(msgs) = body.pointer("/result/messages").and_then(Value::as_array) {
-                msgs.iter().filter_map(|m| m.pointer("/content/text").and_then(Value::as_str)).for_each(|t| push(&mut text, t));
+                msgs.iter()
+                    .filter_map(|m| m.pointer("/content/text").and_then(Value::as_str))
+                    .for_each(|t| push(&mut text, t));
             }
         }
         Proto::A2a => {
@@ -238,12 +320,16 @@ pub fn extract_response(proto: Proto, body: &Value) -> String {
         }
         Proto::Llm => {
             if let Some(ch) = body.get("choices").and_then(Value::as_array) {
-                ch.iter().filter_map(|c| c.pointer("/message/content").and_then(Value::as_str)).for_each(|t| push(&mut text, t));
+                ch.iter()
+                    .filter_map(|c| c.pointer("/message/content").and_then(Value::as_str))
+                    .for_each(|t| push(&mut text, t));
             }
             if let Some(out) = body.get("output").and_then(Value::as_array) {
                 for o in out {
                     if let Some(cs) = o.get("content").and_then(Value::as_array) {
-                        cs.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).for_each(|t| push(&mut text, t));
+                        cs.iter()
+                            .filter_map(|c| c.get("text").and_then(Value::as_str))
+                            .for_each(|t| push(&mut text, t));
                     }
                 }
             }
@@ -290,14 +376,30 @@ impl<'de> Visitor<'de> for StrictVisitor {
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("any JSON value")
     }
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> { Ok(Value::Bool(v)) }
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> { Ok(Value::Number(v.into())) }
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> { Ok(Number::from_f64(v).map_or(Value::Null, Value::Number)) }
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> { Ok(Value::String(v.to_string())) }
-    fn visit_string<E>(self, v: String) -> Result<Value, E> { Ok(Value::String(v)) }
-    fn visit_unit<E>(self) -> Result<Value, E> { Ok(Value::Null) }
-    fn visit_none<E>(self) -> Result<Value, E> { Ok(Value::Null) }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut out = Vec::new();
         while let Some(Strict(v)) = seq.next_element()? {
@@ -309,7 +411,10 @@ impl<'de> Visitor<'de> for StrictVisitor {
         let mut out = Map::new();
         while let Some(k) = map.next_key::<String>()? {
             if out.contains_key(&k) {
-                return Err(de::Error::custom(format!("duplicate key '{}'", k.chars().take(32).collect::<String>())));
+                return Err(de::Error::custom(format!(
+                    "duplicate key '{}'",
+                    k.chars().take(32).collect::<String>()
+                )));
             }
             let Strict(v) = map.next_value()?;
             out.insert(k, v);
@@ -336,7 +441,9 @@ pub fn looks_like_json(raw: &[u8]) -> bool {
             break;
         }
     }
-    matches!(b.first(), Some(b'{') | Some(b'[')) || raw.windows(9).any(|w| w == b"\"jsonrpc\"") || raw.windows(7).any(|w| w == b"jsonrpc")
+    matches!(b.first(), Some(b'{') | Some(b'['))
+        || raw.windows(9).any(|w| w == b"\"jsonrpc\"")
+        || raw.windows(7).any(|w| w == b"jsonrpc")
 }
 
 /// One server-sent event: the non-data lines (event:, id:, retry:, comments) kept verbatim,
@@ -364,7 +471,10 @@ pub fn parse_sse(raw: &[u8]) -> Option<Vec<SseEvent>> {
             }
         }
         if !data.is_empty() {
-            out.push(SseEvent { other, data: data.join("\n") });
+            out.push(SseEvent {
+                other,
+                data: data.join("\n"),
+            });
         }
     }
     (!out.is_empty()).then_some(out)
@@ -386,7 +496,10 @@ pub fn render_sse(events: &[SseEvent], docs: &[Value]) -> String {
 }
 
 pub fn is_jsonrpc_batch(v: &Value) -> bool {
-    v.as_array().map_or(false, |a| a.iter().any(|x| x.get("jsonrpc").is_some() || x.get("method").is_some()))
+    v.as_array().is_some_and(|a| {
+        a.iter()
+            .any(|x| x.get("jsonrpc").is_some() || x.get("method").is_some())
+    })
 }
 
 pub struct Reply {
@@ -418,7 +531,14 @@ pub fn with_status(r: Reply, status: u32) -> Reply {
     Reply { status, body, ..r }
 }
 
-pub fn block_reply(proto: Proto, rpc_id: Option<&Value>, message: &str, reason: &str, tool_result_style: bool, direction: &str) -> Reply {
+pub fn block_reply(
+    proto: Proto,
+    rpc_id: Option<&Value>,
+    message: &str,
+    reason: &str,
+    tool_result_style: bool,
+    direction: &str,
+) -> Reply {
     let id = rpc_id.cloned().unwrap_or(Value::Null);
     let data = json!({"policy": "purview-data-guard", "reason": reason, "direction": direction});
     match proto {
@@ -451,7 +571,17 @@ mod t {
 
     #[test]
     fn with_status_keeps_problem_json_consistent() {
-        let r = with_status(block_reply(Proto::Http, None, "m", "malformed-request", false, "request"), 400);
+        let r = with_status(
+            block_reply(
+                Proto::Http,
+                None,
+                "m",
+                "malformed-request",
+                false,
+                "request",
+            ),
+            400,
+        );
         assert_eq!(r.status, 400);
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["status"], 400);
@@ -462,7 +592,12 @@ mod t {
         let mcp = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"}});
         let a2a = json!({"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"parts":[]}}});
         let llm = json!({"model":"gpt","messages":[]});
-        let r = |b| ReqInfo { path: "/", mcp_header: false, a2a_header: false, body: Some(b) };
+        let r = |b| ReqInfo {
+            path: "/",
+            mcp_header: false,
+            a2a_header: false,
+            body: Some(b),
+        };
         assert_eq!(detect("auto", &r(&mcp)), Proto::Mcp);
         assert_eq!(detect("auto", &r(&a2a)), Proto::A2a);
         assert_eq!(detect("auto", &r(&llm)), Proto::Llm);
@@ -489,7 +624,10 @@ mod t {
         let e = extract_request(Proto::A2a, "/", Some(&a));
         assert_eq!(e.text, "hello\niban: X");
         let l = json!({"model":"m","messages":[{"role":"user","content":"secret"},{"role":"user","content":[{"type":"text","text":"two"}]}]});
-        assert_eq!(extract_request(Proto::Llm, "/v1/chat/completions", Some(&l)).text, "secret\ntwo");
+        assert_eq!(
+            extract_request(Proto::Llm, "/v1/chat/completions", Some(&l)).text,
+            "secret\ntwo"
+        );
         let mr = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"row1"}],"structuredContent":{"iban":"DE1"}}});
         assert_eq!(extract_response(Proto::Mcp, &mr), "row1\niban: DE1");
         let lr = json!({"choices":[{"message":{"content":"answer"}}]});
@@ -504,8 +642,10 @@ mod t {
         assert!(parse_strict(br#"{"a":1} trailing"#).is_err());
         let v = parse_strict(br#"{"a":[1,2.5,"x",null,true,{"b":{}}]}"#).unwrap();
         assert_eq!(v, json!({"a":[1,2.5,"x",null,true,{"b":{}}]}));
-        assert!(is_jsonrpc_batch(&json!([{"jsonrpc":"2.0","method":"tools/call"}])));
-        assert!(!is_jsonrpc_batch(&json!([1,2])));
+        assert!(is_jsonrpc_batch(
+            &json!([{"jsonrpc":"2.0","method":"tools/call"}])
+        ));
+        assert!(!is_jsonrpc_batch(&json!([1, 2])));
         assert!(!is_jsonrpc_batch(&json!({"jsonrpc":"2.0"})));
     }
 
@@ -519,13 +659,30 @@ mod t {
 
     #[test]
     fn block_reply_never_echoes_content_and_keeps_id() {
-        let r = block_reply(Proto::Mcp, Some(&json!(7)), "blocked", "purview-dlp", true, "request");
+        let r = block_reply(
+            Proto::Mcp,
+            Some(&json!(7)),
+            "blocked",
+            "purview-dlp",
+            true,
+            "request",
+        );
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["id"], 7);
         assert_eq!(v["result"]["isError"], true);
-        let r = block_reply(Proto::Mcp, Some(&json!(7)), "blocked", "purview-dlp", false, "request");
+        let r = block_reply(
+            Proto::Mcp,
+            Some(&json!(7)),
+            "blocked",
+            "purview-dlp",
+            false,
+            "request",
+        );
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["error"]["code"], RPC_BLOCK_CODE);
-        assert_eq!(block_reply(Proto::Llm, None, "b", "r", true, "response").status, 403);
+        assert_eq!(
+            block_reply(Proto::Llm, None, "b", "r", true, "response").status,
+            403
+        );
     }
 }

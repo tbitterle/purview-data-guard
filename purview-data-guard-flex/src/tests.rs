@@ -3,12 +3,15 @@
 //! mocked as PDK services, and every outbound call is recorded so the tests can assert
 //! call counts (caching), request shapes and that the upstream is (not) called.
 
+#[allow(clippy::module_inception)] // file module + inner test module, kept for the pdk-unit layout
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
     use pdk::authentication::AuthenticationData;
-    use pdk_unit::{TraceBackend, UnitHttpMessage, UnitHttpRequest, UnitHttpResponse, UnitTest, UnitTestBuilder};
+    use pdk_unit::{
+        TraceBackend, UnitHttpMessage, UnitHttpRequest, UnitHttpResponse, UnitTest, UnitTestBuilder,
+    };
     use serde_json::{json, Value};
 
     const TENANT: &str = "11111111-2222-3333-4444-555555555555";
@@ -78,7 +81,7 @@ mod tests {
         let b = v.to_string();
         UnitHttpResponse::new(status)
             .with_header("content-type", "application/json")
-            .with_header("content-length", &b.len().to_string())
+            .with_header("content-length", b.len().to_string())
             .with_body(b)
     }
 
@@ -103,16 +106,24 @@ mod tests {
         c.to_string()
     }
 
-    fn tester(cfg: String, upstream: Rc<TraceBackend<UnitHttpResponse>>, scen: Scenario) -> (UnitTest, Mocks) {
+    fn tester(
+        cfg: String,
+        upstream: Rc<TraceBackend<UnitHttpResponse>>,
+        scen: Scenario,
+    ) -> (UnitTest, Mocks) {
         let rec = Rc::new(RefCell::new(Rec::default()));
         let scen = Rc::new(RefCell::new(scen));
         let (r1, s1) = (Rc::clone(&rec), Rc::clone(&scen));
         let login = move |req: UnitHttpRequest| {
             let mut r = r1.borrow_mut();
             r.token += 1;
-            r.token_forms.push(String::from_utf8_lossy(req.body()).to_string());
+            r.token_forms
+                .push(String::from_utf8_lossy(req.body()).to_string());
             let s = s1.borrow();
-            json_resp(s.token_status, &json!({"token_type":"Bearer","expires_in":s.token_expires,"access_token":format!("tok-{}", r.token)}))
+            json_resp(
+                s.token_status,
+                &json!({"token_type":"Bearer","expires_in":s.token_expires,"access_token":format!("tok-{}", r.token)}),
+            )
         };
         let (r2, s2) = (Rc::clone(&rec), Rc::clone(&scen));
         let graph = move |req: UnitHttpRequest| {
@@ -124,16 +135,28 @@ mod tests {
                 return json_resp(s.scopes_status, &s.scopes).with_header("etag", "\"scope-1\"");
             }
             if path.ends_with("/activities/contentActivities") {
-                r.activities.push(serde_json::from_slice(req.body()).unwrap_or(Value::Null));
+                r.activities
+                    .push(serde_json::from_slice(req.body()).unwrap_or(Value::Null));
                 return json_resp(201, &json!({"id":"a1"}));
             }
             if path.ends_with("/processContent") {
                 let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
-                let act = body.pointer("/contentToProcess/activityMetadata/activity").and_then(Value::as_str).unwrap_or("").to_string();
+                let act = body
+                    .pointer("/contentToProcess/activityMetadata/activity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 r.process.push(body);
                 r.process_paths.push(path);
-                r.process_hdrs.push((req.header("if-none-match").map(str::to_string), req.header("prefer").map(str::to_string)));
-                let v = if act == "downloadText" { &s.process_download } else { &s.process_upload };
+                r.process_hdrs.push((
+                    req.header("if-none-match").map(str::to_string),
+                    req.header("prefer").map(str::to_string),
+                ));
+                let v = if act == "downloadText" {
+                    &s.process_download
+                } else {
+                    &s.process_upload
+                };
                 return json_resp(s.process_status, v);
             }
             json_resp(404, &json!({"error":"nf"}))
@@ -163,7 +186,12 @@ mod tests {
     }
 
     fn auth(props: Value) -> AuthenticationData {
-        AuthenticationData::new(Some("user@contoso.example".to_string()), Some("agent-client-1".to_string()), Some("Agent".to_string()), props)
+        AuthenticationData::new(
+            Some("user@contoso.example".to_string()),
+            Some("agent-client-1".to_string()),
+            Some("Agent".to_string()),
+            props,
+        )
     }
 
     fn call(tool: &str, args: Value) -> UnitHttpRequest {
@@ -191,10 +219,22 @@ mod tests {
         let rec = m.rec.borrow();
         assert_eq!(rec.scopes, 1);
         assert_eq!(rec.process.len(), 2, "upload + download");
-        assert!(rec.process_paths[0].contains(&format!("/v1.0/users/{OID}/dataSecurityAndGovernance/processContent")));
-        assert_eq!(rec.process[0]["contentToProcess"]["contentEntries"][0]["content"]["data"], "q: quarterly report");
-        assert_eq!(rec.process[1]["contentToProcess"]["activityMetadata"]["activity"], "downloadText");
-        assert_eq!(rec.process[0]["contentToProcess"]["protectedAppMetadata"]["applicationLocation"]["value"], "app-1");
+        assert!(rec.process_paths[0].contains(&format!(
+            "/v1.0/users/{OID}/dataSecurityAndGovernance/processContent"
+        )));
+        assert_eq!(
+            rec.process[0]["contentToProcess"]["contentEntries"][0]["content"]["data"],
+            "q: quarterly report"
+        );
+        assert_eq!(
+            rec.process[1]["contentToProcess"]["activityMetadata"]["activity"],
+            "downloadText"
+        );
+        assert_eq!(
+            rec.process[0]["contentToProcess"]["protectedAppMetadata"]["applicationLocation"]
+                ["value"],
+            "app-1"
+        );
         assert!(rec.token_forms[0].contains("scope=https%3A%2F%2Fgraph.microsoft.com%2F.default"));
         assert_eq!(body(&r)["result"]["isError"], false);
     }
@@ -203,7 +243,10 @@ mod tests {
     #[test]
     fn l02_request_block_upstream_not_called_no_echo() {
         let up = upstream(&json!({}));
-        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_upload: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("send_payment", json!({"iban": IBAN})));
         assert_eq!(r.status_code(), 200);
@@ -211,21 +254,35 @@ mod tests {
         let b = body(&r);
         assert_eq!(b["id"], 42);
         assert_eq!(b["result"]["isError"], true);
-        assert!(!String::from_utf8_lossy(r.body()).contains(IBAN), "no echo of blocked content");
-        assert_eq!(b["result"]["_meta"]["purview-data-guard"]["reason"], "purview-dlp");
+        assert!(
+            !String::from_utf8_lossy(r.body()).contains(IBAN),
+            "no echo of blocked content"
+        );
+        assert_eq!(
+            b["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-dlp"
+        );
     }
 
     // L03 — audit mode: Purview says block, traffic still flows
     #[test]
     fn l03_audit_mode_never_blocks() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { process_upload: deny(), process_download: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_upload: deny(),
+            process_download: deny(),
+            ..Default::default()
+        };
         let (mut t, m) = tester(base_cfg(json!({"mode":"audit"})), Rc::clone(&up), scen);
         let r = t.request(call("send_payment", json!({"iban": IBAN})));
         assert_eq!(r.status_code(), 200);
         assert!(up.next().is_some());
         assert_eq!(body(&r)["result"]["isError"], false);
-        assert_eq!(m.rec.borrow().process.len(), 2, "still reported to Purview audit");
+        assert_eq!(
+            m.rec.borrow().process.len(),
+            2,
+            "still reported to Purview audit"
+        );
         assert!(t.logs().iter().any(|l| l.contains("would-block")));
     }
 
@@ -233,30 +290,49 @@ mod tests {
     #[test]
     fn l04_fail_closed_on_graph_error() {
         let up = upstream(&json!({}));
-        let scen = Scenario { scopes_status: 503, ..Default::default() };
+        let scen = Scenario {
+            scopes_status: 503,
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert!(up.next().is_none());
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-unavailable");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-unavailable"
+        );
     }
 
     // L05 — Graph down + failureMode open: forwarded, warning logged
     #[test]
     fn l05_fail_open_on_graph_error() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { process_status: 429, ..Default::default() };
-        let (mut t, _m) = tester(base_cfg(json!({"failureMode":"open"})), Rc::clone(&up), scen);
+        let scen = Scenario {
+            process_status: 429,
+            ..Default::default()
+        };
+        let (mut t, _m) = tester(
+            base_cfg(json!({"failureMode":"open"})),
+            Rc::clone(&up),
+            scen,
+        );
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert!(up.next().is_some());
         assert_eq!(body(&r)["result"]["isError"], false);
-        assert!(t.logs().iter().any(|l| l.contains("error-open") && l.contains("HTTP 429")));
+        assert!(t
+            .logs()
+            .iter()
+            .any(|l| l.contains("error-open") && l.contains("HTTP 429")));
     }
 
     // L06 — no protection scope for the app: processContent is skipped (Microsoft guidance)
     #[test]
     fn l06_no_scope_skips_process_content() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { scopes: json!({"value":[]}), ..Default::default() };
+        let scen = Scenario {
+            scopes: json!({"value":[]}),
+            ..Default::default()
+        };
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         t.request(call("search_docs", json!({"q":"secret x"})));
         assert_eq!(m.rec.borrow().process.len(), 0);
@@ -271,7 +347,11 @@ mod tests {
     #[test]
     fn l07_token_and_scope_are_cached() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false,"assetMappings":[]})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"inspectResponses":false,"assetMappings":[]})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         for _ in 0..3 {
             t.request(call("search_docs", json!({"q":"x"})));
         }
@@ -285,8 +365,15 @@ mod tests {
     #[test]
     fn l08_scope_modified_invalidates_cache() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { process_upload: json!({"protectionScopeState":"modified","policyActions":[]}), ..Default::default() };
-        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false,"assetMappings":[]})), Rc::clone(&up), scen);
+        let scen = Scenario {
+            process_upload: json!({"protectionScopeState":"modified","policyActions":[]}),
+            ..Default::default()
+        };
+        let (mut t, m) = tester(
+            base_cfg(json!({"inspectResponses":false,"assetMappings":[]})),
+            Rc::clone(&up),
+            scen,
+        );
         t.request(call("search_docs", json!({"q":"x"})));
         t.request(call("search_docs", json!({"q":"y"})));
         assert_eq!(m.rec.borrow().scopes, 2);
@@ -295,51 +382,80 @@ mod tests {
     // L09 — classification-driven masking of an MCP tool result (JSON inside content[].text)
     #[test]
     fn l09_masks_classified_fields_in_tool_result() {
-        let rows = json!([{"name":"Anna","iban":IBAN,"email":"anna@contoso.example","region":"CH"}]);
+        let rows =
+            json!([{"name":"Anna","iban":IBAN,"email":"anna@contoso.example","region":"CH"}]);
         let up = upstream(&mcp_result(&rows));
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"42"})));
         assert_eq!(r.status_code(), 200);
         let raw = String::from_utf8_lossy(r.body()).to_string();
         assert!(!raw.contains(IBAN), "IBAN must be masked");
-        assert!(!raw.contains("anna@contoso.example"), "email must be tokenised");
-        let inner: Value = serde_json::from_str(body(&r)["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            !raw.contains("anna@contoso.example"),
+            "email must be tokenised"
+        );
+        let inner: Value =
+            serde_json::from_str(body(&r)["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(inner[0]["iban"], Value::Null);
         assert!(inner[0]["email"].as_str().unwrap().starts_with("tok_"));
         assert_eq!(inner[0]["region"], "CH");
-        assert_eq!(r.header("content-length").map(|l| l.parse::<usize>().unwrap()), Some(r.body().len()));
+        assert_eq!(
+            r.header("content-length")
+                .map(|l| l.parse::<usize>().unwrap()),
+            Some(r.body().len())
+        );
         let rec = m.rec.borrow();
         assert_eq!(rec.atlas, 1);
         // Purview DLP saw the MASKED result, not the raw IBAN
-        let dl = rec.process[1]["contentToProcess"]["contentEntries"][0]["content"]["data"].as_str().unwrap();
+        let dl = rec.process[1]["contentToProcess"]["contentEntries"][0]["content"]["data"]
+            .as_str()
+            .unwrap();
         assert!(!dl.contains(IBAN));
-        assert!(rec.token_forms.iter().any(|f| f.contains("purview.azure.net")));
+        assert!(rec
+            .token_forms
+            .iter()
+            .any(|f| f.contains("purview.azure.net")));
     }
 
     // L10 — Purview DLP blocks the tool result (downloadText)
     #[test]
     fn l10_response_block_by_dlp() {
         let up = upstream(&mcp_result(&json!({"doc":"board minutes"})));
-        let scen = Scenario { process_download: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_download: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("search_docs", json!({"q":"minutes"})));
         let b = body(&r);
         assert_eq!(b["result"]["isError"], true);
         assert!(!String::from_utf8_lossy(r.body()).contains("board minutes"));
-        assert_eq!(b["result"]["_meta"]["purview-data-guard"]["direction"], "response");
+        assert_eq!(
+            b["result"]["_meta"]["purview-data-guard"]["direction"],
+            "response"
+        );
     }
 
     // L11 — 'block' mask rule on a classification blocks the whole result
     #[test]
     fn l11_block_rule_on_classification() {
         let up = upstream(&mcp_result(&json!([{"iban":IBAN}])));
-        let cfg = base_cfg(json!({"maskRules":[{"classification":"MICROSOFT.FINANCIAL.EU.IBAN","action":"block"}]}));
+        let cfg = base_cfg(
+            json!({"maskRules":[{"classification":"MICROSOFT.FINANCIAL.EU.IBAN","action":"block"}]}),
+        );
         let (mut t, _m) = tester(cfg, Rc::clone(&up), Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})));
         let b = body(&r);
         assert_eq!(b["result"]["isError"], true);
-        assert_eq!(b["result"]["_meta"]["purview-data-guard"]["reason"], "classified-data");
-        assert!(!String::from_utf8_lossy(r.body()).contains("MICROSOFT.FINANCIAL"), "classification name not disclosed");
+        assert_eq!(
+            b["result"]["_meta"]["purview-data-guard"]["reason"],
+            "classified-data"
+        );
+        assert!(
+            !String::from_utf8_lossy(r.body()).contains("MICROSOFT.FINANCIAL"),
+            "classification name not disclosed"
+        );
     }
 
     // L12 — SSE answer to a JSON-RPC call is inspected (DLP sees it, body unchanged when clean);
@@ -347,19 +463,39 @@ mod tests {
     #[test]
     fn l12_sse_inspected_or_uninspectable() {
         let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"fine\"}]}}\n\n";
-        let mk = |b: &'static str| Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "text/event-stream").with_body(b)));
+        let mk = |b: &'static str| {
+            Rc::new(TraceBackend::new(
+                UnitHttpResponse::new(200)
+                    .with_header("content-type", "text/event-stream")
+                    .with_body(b),
+            ))
+        };
         let (mut t, m) = tester(base_cfg(json!({})), mk(sse), Scenario::default());
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert_eq!(String::from_utf8_lossy(r.body()), sse);
-        assert_eq!(m.rec.borrow().process.len(), 2, "download DLP ran on the SSE event");
+        assert_eq!(
+            m.rec.borrow().process.len(),
+            2,
+            "download DLP ran on the SSE event"
+        );
         let bad = "event: message\ndata: not json\n\n";
         let (mut t1, _m1) = tester(base_cfg(json!({})), mk(bad), Scenario::default());
         let r1 = t1.request(call("search_docs", json!({"q":"x"})));
         assert_eq!(String::from_utf8_lossy(r1.body()), bad);
-        assert!(t1.logs().iter().any(|l| l.contains("uninspected") && l.contains("sse-unparseable")));
-        let (mut t2, _m2) = tester(base_cfg(json!({"uninspectableResponses":"block"})), mk(bad), Scenario::default());
+        assert!(t1
+            .logs()
+            .iter()
+            .any(|l| l.contains("uninspected") && l.contains("sse-unparseable")));
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({"uninspectableResponses":"block"})),
+            mk(bad),
+            Scenario::default(),
+        );
         let r2 = t2.request(call("search_docs", json!({"q":"x"})));
-        assert_eq!(body(&r2)["result"]["_meta"]["purview-data-guard"]["reason"], "uninspectable");
+        assert_eq!(
+            body(&r2)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "uninspectable"
+        );
     }
 
     // L13 — no user identity: fail closed blocks; fallbackUserId is used when configured
@@ -374,10 +510,17 @@ mod tests {
         let up = upstream(&mcp_result(&json!({"ok":1})));
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         let r = t.request(noid());
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "identity-required");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "identity-required"
+        );
         assert!(up.next().is_none());
         let up2 = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t2, m2) = tester(base_cfg(json!({"fallbackUserId": FALLBACK})), Rc::clone(&up2), Scenario::default());
+        let (mut t2, m2) = tester(
+            base_cfg(json!({"fallbackUserId": FALLBACK})),
+            Rc::clone(&up2),
+            Scenario::default(),
+        );
         t2.request(noid());
         assert!(up2.next().is_some());
         assert!(m2.rec.borrow().process_paths[0].contains(FALLBACK));
@@ -386,7 +529,10 @@ mod tests {
     // L14 — a forged bearer token WITHOUT an upstream auth policy is never trusted
     #[test]
     fn l14_unvalidated_bearer_is_ignored() {
-        let payload = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, json!({"oid": OID}).to_string());
+        let payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            json!({"oid": OID}).to_string(),
+        );
         let req = UnitHttpRequest::post()
             .with_path("/mcp")
             .with_header("content-type", "application/json")
@@ -395,14 +541,20 @@ mod tests {
         let up = upstream(&json!({}));
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         let r = t.request(req);
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "identity-required");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "identity-required"
+        );
         assert_eq!(m.rec.borrow().process.len(), 0);
     }
 
     // L15 — bearer claim IS used when an auth policy ran (Authentication present, no claims)
     #[test]
     fn l15_bearer_claim_after_auth_policy() {
-        let payload = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, json!({"oid": OID}).to_string());
+        let payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            json!({"oid": OID}).to_string(),
+        );
         let req = UnitHttpRequest::post()
             .with_path("/mcp")
             .with_header("content-type", "application/json")
@@ -413,17 +565,24 @@ mod tests {
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         t.request(req);
         assert!(m.rec.borrow().process_paths[0].contains(OID));
-        assert!(t.logs().iter().any(|l| l.contains("\"identitySource\":\"bearer\"")));
+        assert!(t
+            .logs()
+            .iter()
+            .any(|l| l.contains("\"identitySource\":\"bearer\"")));
     }
 
     // L16 — path injection via a non-GUID oid is rejected
     #[test]
     fn l16_non_guid_oid_rejected() {
-        let req = call("search_docs", json!({"q":"x"})).with_authentication_data(auth(json!({"oid":"../../../me/drive"})));
+        let req = call("search_docs", json!({"q":"x"}))
+            .with_authentication_data(auth(json!({"oid":"../../../me/drive"})));
         let up = upstream(&json!({}));
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         let r = t.request(req);
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "identity-required");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "identity-required"
+        );
         assert_eq!(m.rec.borrow().scopes, 0);
     }
 
@@ -431,23 +590,40 @@ mod tests {
     #[test]
     fn l17_exempt_client() {
         let up = upstream(&mcp_result(&json!({"iban":IBAN})));
-        let (mut t, m) = tester(base_cfg(json!({"exemptClientIds":["agent-client-1"]})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"exemptClientIds":["agent-client-1"]})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert!(String::from_utf8_lossy(r.body()).contains(IBAN));
         let rec = m.rec.borrow();
-        assert_eq!((rec.token, rec.scopes, rec.process.len(), rec.atlas), (0, 0, 0, 0));
-        assert!(t.logs().iter().any(|l| l.contains("\"outcome\":\"exempt\"")));
+        assert_eq!(
+            (rec.token, rec.scopes, rec.process.len(), rec.atlas),
+            (0, 0, 0, 0)
+        );
+        assert!(t
+            .logs()
+            .iter()
+            .any(|l| l.contains("\"outcome\":\"exempt\"")));
     }
 
     // L18 — invalid configuration fails CLOSED with 503
     #[test]
     fn l18_invalid_config_fails_closed() {
         let up = upstream(&json!({}));
-        let (mut t, _m) = tester(base_cfg(json!({"tenantId":"not-a-guid"})), Rc::clone(&up), Scenario::default());
+        let (mut t, _m) = tester(
+            base_cfg(json!({"tenantId":"not-a-guid"})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert_eq!(r.status_code(), 503);
         assert!(up.next().is_none());
-        assert!(!String::from_utf8_lossy(r.body()).contains("tenantId"), "no config details to the caller");
+        assert!(
+            !String::from_utf8_lossy(r.body()).contains("tenantId"),
+            "no config details to the caller"
+        );
     }
 
     // L19 — discovery calls (tools/list) are not sent to Purview
@@ -468,7 +644,10 @@ mod tests {
     #[test]
     fn l20_llm_block_is_openai_compatible() {
         let up = upstream(&json!({}));
-        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_upload: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let req = UnitHttpRequest::post()
             .with_path("/v1/chat/completions")
@@ -497,16 +676,27 @@ mod tests {
     // L22 — upstream errors of unmasked tools pass untouched; masked tools are masked even on 5xx
     #[test]
     fn l22_upstream_errors() {
-        let mk = || Rc::new(TraceBackend::new(json_resp(500, &json!({"error":"boom","iban":IBAN}))));
+        let mk = || {
+            Rc::new(TraceBackend::new(json_resp(
+                500,
+                &json!({"error":"boom","iban":IBAN}),
+            )))
+        };
         let (mut t, m) = tester(base_cfg(json!({})), mk(), Scenario::default());
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert_eq!(r.status_code(), 500);
-        assert!(String::from_utf8_lossy(r.body()).contains(IBAN), "unmasked tool: untouched");
+        assert!(
+            String::from_utf8_lossy(r.body()).contains(IBAN),
+            "unmasked tool: untouched"
+        );
         assert_eq!(m.rec.borrow().atlas, 0);
         let (mut t2, m2) = tester(base_cfg(json!({})), mk(), Scenario::default());
         let r2 = t2.request(call("get_customer", json!({"id":"1"})));
         assert_eq!(r2.status_code(), 500);
-        assert!(!String::from_utf8_lossy(r2.body()).contains(IBAN), "masked tool: rows in an error body are masked");
+        assert!(
+            !String::from_utf8_lossy(r2.body()).contains(IBAN),
+            "masked tool: rows in an error body are masked"
+        );
         assert_eq!(m2.rec.borrow().atlas, 1);
     }
 
@@ -514,16 +704,36 @@ mod tests {
     #[test]
     fn l23_token_edge_cases() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { token_expires: 60, ..Default::default() };
-        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false,"assetMappings":[]})), Rc::clone(&up), scen);
+        let scen = Scenario {
+            token_expires: 60,
+            ..Default::default()
+        };
+        let (mut t, m) = tester(
+            base_cfg(json!({"inspectResponses":false,"assetMappings":[]})),
+            Rc::clone(&up),
+            scen,
+        );
         t.request(call("search_docs", json!({"q":"a"})));
         t.request(call("search_docs", json!({"q":"b"})));
-        assert!(m.rec.borrow().token >= 3, "short-lived token must not be cached");
+        assert!(
+            m.rec.borrow().token >= 3,
+            "short-lived token must not be cached"
+        );
         m.scen.borrow_mut().token_status = 401;
         let up2 = upstream(&json!({}));
-        let (mut t2, _m2) = tester(base_cfg(json!({})), Rc::clone(&up2), Scenario { token_status: 401, ..Default::default() });
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({})),
+            Rc::clone(&up2),
+            Scenario {
+                token_status: 401,
+                ..Default::default()
+            },
+        );
         let r = t2.request(call("search_docs", json!({"q":"a"})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-unavailable");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-unavailable"
+        );
         assert!(up2.next().is_none());
     }
 
@@ -531,7 +741,13 @@ mod tests {
     #[test]
     fn l24_truncation_flag() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t, m) = tester(base_cfg(json!({"maxInspectBytes":1024,"inspectResponses":false,"oversizeContent":"truncate"})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(
+                json!({"maxInspectBytes":1024,"inspectResponses":false,"oversizeContent":"truncate"}),
+            ),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         t.request(call("search_docs", json!({"q":"x".repeat(5000)})));
         let rec = m.rec.borrow();
         let e = &rec.process[0]["contentToProcess"]["contentEntries"][0];
@@ -543,10 +759,27 @@ mod tests {
     #[test]
     fn l25_datamap_failure_modes() {
         let rows = json!([{"iban":IBAN}]);
-        let (mut t, _m) = tester(base_cfg(json!({})), upstream(&mcp_result(&rows)), Scenario { atlas_status: 503, ..Default::default() });
+        let (mut t, _m) = tester(
+            base_cfg(json!({})),
+            upstream(&mcp_result(&rows)),
+            Scenario {
+                atlas_status: 503,
+                ..Default::default()
+            },
+        );
         let r = t.request(call("get_customer", json!({"id":"1"})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-unavailable");
-        let (mut t2, _m2) = tester(base_cfg(json!({"failureMode":"open"})), upstream(&mcp_result(&rows)), Scenario { atlas_status: 503, ..Default::default() });
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-unavailable"
+        );
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({"failureMode":"open"})),
+            upstream(&mcp_result(&rows)),
+            Scenario {
+                atlas_status: 503,
+                ..Default::default()
+            },
+        );
         let r2 = t2.request(call("get_customer", json!({"id":"1"})));
         assert_eq!(body(&r2)["result"]["isError"], false);
     }
@@ -555,7 +788,11 @@ mod tests {
     #[test]
     fn l26_classification_cache() {
         let up = upstream(&mcp_result(&json!([{"iban":IBAN}])));
-        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"inspectResponses":false})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         t.request(call("get_customer", json!({"id":"1"})));
         t.request(call("get_customer", json!({"id":"2"})));
         assert_eq!(m.rec.borrow().atlas, 1);
@@ -565,7 +802,10 @@ mod tests {
     #[test]
     fn l27_a2a_block() {
         let up = upstream(&json!({}));
-        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_upload: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let req = UnitHttpRequest::post()
             .with_path("/a2a")
@@ -583,8 +823,10 @@ mod tests {
     #[test]
     fn l28_static_classification_source() {
         let rows = json!([{"iban":IBAN,"region":"CH"}]);
-        let cfg = base_cfg(json!({"classificationSource":"static","purviewService":Value::Null,"assetMappings":[],
-            "staticClassifications":[{"tool":"get_customer","field":"IBAN","classification":"MICROSOFT.FINANCIAL.EU.IBAN"}]}));
+        let cfg = base_cfg(
+            json!({"classificationSource":"static","purviewService":Value::Null,"assetMappings":[],
+            "staticClassifications":[{"tool":"get_customer","field":"IBAN","classification":"MICROSOFT.FINANCIAL.EU.IBAN"}]}),
+        );
         let (mut t, m) = tester(cfg, upstream(&mcp_result(&rows)), Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
@@ -606,25 +848,41 @@ mod tests {
         let rows: Vec<Value> = (0..2000).map(|i| json!({"id":i,"name":format!("N{i}"),"iban":IBAN,"email":format!("u{i}@x.example"),"region":"CH"})).collect();
         let big = mcp_result(&Value::Array(rows));
         let size = big.to_string().len();
-        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false})), upstream(&big), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"inspectResponses":false})),
+            upstream(&big),
+            Scenario::default(),
+        );
         let t0 = Instant::now();
         let r = t.request(call("get_customer", json!({"id":"1"})));
         let first = t0.elapsed();
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
         let n = 50;
         let t1 = Instant::now();
-        for _ in 0..n { t.request(call("get_customer", json!({"id":"1"}))); }
+        for _ in 0..n {
+            t.request(call("get_customer", json!({"id":"1"})));
+        }
         let per_big = t1.elapsed() / n;
         let small = mcp_result(&json!({"ok":1}));
         let (mut t2, m2) = tester(base_cfg(json!({})), upstream(&small), Scenario::default());
         let k = 1000;
         let t2s = Instant::now();
-        for i in 0..k { t2.request(call("search_docs", json!({"q": format!("query {i}")}))); }
+        for i in 0..k {
+            t2.request(call("search_docs", json!({"q": format!("query {i}")})));
+        }
         let per_small = t2s.elapsed() / k;
         let rec2 = m2.rec.borrow();
         eprintln!("PERF masked body {size} bytes (2000 rows x 2 classified fields): first {:?}, steady {:?}/req", first, per_big);
-        eprintln!("PERF small MCP call incl. 2 processContent builds/parses: {:?}/req over {k} reqs", per_small);
-        eprintln!("PERF burst {k}: token calls {}, scope calls {}, processContent {}", rec2.token, rec2.scopes, rec2.process.len());
+        eprintln!(
+            "PERF small MCP call incl. 2 processContent builds/parses: {:?}/req over {k} reqs",
+            per_small
+        );
+        eprintln!(
+            "PERF burst {k}: token calls {}, scope calls {}, processContent {}",
+            rec2.token,
+            rec2.scopes,
+            rec2.process.len()
+        );
         assert_eq!(rec2.token, 1);
         assert_eq!(rec2.scopes, 1);
         assert_eq!(m.rec.borrow().atlas, 1);
@@ -644,7 +902,10 @@ mod tests {
     #[test]
     fn r04_renamed_key_caught_by_dlp_defense_in_depth() {
         let up = upstream(&mcp_result(&json!([{"bank_acct": IBAN}])));
-        let scen = Scenario { process_download: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_download: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), up, scen);
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert_eq!(body(&r)["result"]["isError"], true);
@@ -655,9 +916,19 @@ mod tests {
     #[test]
     fn r05_oversize_block() {
         let up = upstream(&json!({}));
-        let (mut t, m) = tester(base_cfg(json!({"maxInspectBytes":1024,"oversizeContent":"block"})), Rc::clone(&up), Scenario::default());
-        let r = t.request(call("search_docs", json!({"q": format!("{} {IBAN}", "x".repeat(2000))})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "content-too-large");
+        let (mut t, m) = tester(
+            base_cfg(json!({"maxInspectBytes":1024,"oversizeContent":"block"})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
+        let r = t.request(call(
+            "search_docs",
+            json!({"q": format!("{} {IBAN}", "x".repeat(2000))}),
+        ));
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "content-too-large"
+        );
         assert!(up.next().is_none());
         assert_eq!(m.rec.borrow().process.len(), 0);
     }
@@ -667,7 +938,9 @@ mod tests {
     fn r06_accept_encoding_stripped() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
-        t.request(call("get_customer", json!({"id":"1"})).with_header("accept-encoding", "gzip, br"));
+        t.request(
+            call("get_customer", json!({"id":"1"})).with_header("accept-encoding", "gzip, br"),
+        );
         let seen = up.next().expect("upstream called");
         assert!(seen.header("accept-encoding").is_none());
     }
@@ -676,7 +949,11 @@ mod tests {
     #[test]
     fn r07_chunked_response_is_masked() {
         let b = mcp_result(&json!([{"iban": IBAN}])).to_string();
-        let up = Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(b)));
+        let up = Rc::new(TraceBackend::new(
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "application/json")
+                .with_body(b),
+        ));
         let (mut t, _m) = tester(base_cfg(json!({})), up, Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
@@ -687,16 +964,40 @@ mod tests {
     #[test]
     fn r08_masked_tool_never_streams_unmasked() {
         let sse = format!("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{IBAN}\"}}]}}}}\n\n");
-        let up = Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "text/event-stream").with_body(sse)));
+        let up = Rc::new(TraceBackend::new(
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "text/event-stream")
+                .with_body(sse),
+        ));
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
-        let r = t.request(call("get_customer", json!({"id":"1"})).with_header("accept", "application/json, text/event-stream"));
-        assert_eq!(up.next().unwrap().header("accept"), Some("application/json, text/event-stream"));
+        let r = t.request(
+            call("get_customer", json!({"id":"1"}))
+                .with_header("accept", "application/json, text/event-stream"),
+        );
+        assert_eq!(
+            up.next().unwrap().header("accept"),
+            Some("application/json, text/event-stream")
+        );
         let out = String::from_utf8_lossy(r.body()).to_string();
         assert!(!out.contains(IBAN), "unmasked stream must not pass");
-        assert!(out.starts_with("event: message\ndata: ") && out.contains(crate::mask::WITHHELD), "SSE answer is masked in place: {out}");
-        let (mut t2, _m2) = tester(base_cfg(json!({"forceJsonResponses": true})), Rc::clone(&up), Scenario::default());
-        t2.request(call("get_customer", json!({"id":"1"})).with_header("accept", "application/json, text/event-stream"));
-        assert_eq!(up.next().unwrap().header("accept"), Some("application/json"), "opt-in rewrite");
+        assert!(
+            out.starts_with("event: message\ndata: ") && out.contains(crate::mask::WITHHELD),
+            "SSE answer is masked in place: {out}"
+        );
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({"forceJsonResponses": true})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
+        t2.request(
+            call("get_customer", json!({"id":"1"}))
+                .with_header("accept", "application/json, text/event-stream"),
+        );
+        assert_eq!(
+            up.next().unwrap().header("accept"),
+            Some("application/json"),
+            "opt-in rewrite"
+        );
     }
 
     // R09 — tool-name case variant still hits the mapping
@@ -733,7 +1034,11 @@ mod tests {
     // R12 — masked tool returning non-JSON is blocked, not passed through unmasked
     #[test]
     fn r12_masked_tool_invalid_json_blocked() {
-        let up = Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "application/json").with_body(format!("{{not json {IBAN}"))));
+        let up = Rc::new(TraceBackend::new(
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "application/json")
+                .with_body(format!("{{not json {IBAN}")),
+        ));
         let (mut t, _m) = tester(base_cfg(json!({})), up, Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
@@ -757,7 +1062,10 @@ mod tests {
         let evil = "\"},\"policyActions\":[],\"x\":{\"";
         t.request(call("search_docs", json!({"q": evil})));
         let rec = m.rec.borrow();
-        assert_eq!(rec.process[0]["contentToProcess"]["contentEntries"][0]["content"]["data"], format!("q: {evil}"));
+        assert_eq!(
+            rec.process[0]["contentToProcess"]["contentEntries"][0]["content"]["data"],
+            format!("q: {evil}")
+        );
         assert!(rec.process_paths[0].ends_with("/processContent"));
     }
 
@@ -765,11 +1073,17 @@ mod tests {
     #[test]
     fn l29_offline_restrict_blocks() {
         let up = upstream(&json!({}));
-        let scen = Scenario { scopes: json!({"value":[{"activities":"uploadText","executionMode":"evaluateOffline",
-            "locations":[{"value":"app-1"}],"policyActions":[{"@odata.type":"#microsoft.graph.restrictAccessAction","action":"restrictAccess","restrictionAction":"block"}]}]}), ..Default::default() };
+        let scen = Scenario {
+            scopes: json!({"value":[{"activities":"uploadText","executionMode":"evaluateOffline",
+            "locations":[{"value":"app-1"}],"policyActions":[{"@odata.type":"#microsoft.graph.restrictAccessAction","action":"restrictAccess","restrictionAction":"block"}]}]}),
+            ..Default::default()
+        };
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-dlp");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-dlp"
+        );
         assert!(up.next().is_none());
         assert_eq!(m.rec.borrow().process.len(), 1, "still reported to Purview");
     }
@@ -778,9 +1092,16 @@ mod tests {
     #[test]
     fn l30_offline_never_blocks_on_verdict() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { scopes: json!({"value":[{"activities":"uploadText","executionMode":"evaluateOffline","locations":[{"value":"app-1"}],"policyActions":[]}]}),
-            process_upload: deny(), ..Default::default() };
-        let (mut t, _m) = tester(base_cfg(json!({"inspectResponses":false})), Rc::clone(&up), scen);
+        let scen = Scenario {
+            scopes: json!({"value":[{"activities":"uploadText","executionMode":"evaluateOffline","locations":[{"value":"app-1"}],"policyActions":[]}]}),
+            process_upload: deny(),
+            ..Default::default()
+        };
+        let (mut t, _m) = tester(
+            base_cfg(json!({"inspectResponses":false})),
+            Rc::clone(&up),
+            scen,
+        );
         t.request(call("search_docs", json!({"q":"x"})));
         assert!(up.next().is_some());
     }
@@ -789,7 +1110,13 @@ mod tests {
     #[test]
     fn l31_agent_metadata() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t, m) = tester(base_cfg(json!({"agentBlueprintId":"bp-42","agentInstanceId":"ag-7","inspectResponses":false})), up, Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(
+                json!({"agentBlueprintId":"bp-42","agentInstanceId":"ag-7","inspectResponses":false}),
+            ),
+            up,
+            Scenario::default(),
+        );
         t.request(call("search_docs", json!({"q":"x"})));
         let a = &m.rec.borrow().process[0]["contentToProcess"]["contentEntries"][0]["agents"][0];
         assert_eq!(a["blueprintId"], "bp-42");
@@ -799,12 +1126,24 @@ mod tests {
     // L32 — masked tool returning free text: withheld by default, allowed when configured
     #[test]
     fn l32_unstructured_text_withheld() {
-        let up = || Rc::new(TraceBackend::new(json_resp(200, &json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":format!("Customer IBAN is {IBAN}")}]}}))));
+        let up = || {
+            Rc::new(TraceBackend::new(json_resp(
+                200,
+                &json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":format!("Customer IBAN is {IBAN}")}]}}),
+            )))
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), up(), Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
-        assert_eq!(body(&r)["result"]["content"][0]["text"], crate::mask::WITHHELD);
-        let (mut t2, _m2) = tester(base_cfg(json!({"unstructuredText":"allow"})), up(), Scenario::default());
+        assert_eq!(
+            body(&r)["result"]["content"][0]["text"],
+            crate::mask::WITHHELD
+        );
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({"unstructuredText":"allow"})),
+            up(),
+            Scenario::default(),
+        );
         let r2 = t2.request(call("get_customer", json!({"id":"1"})));
         assert!(String::from_utf8_lossy(r2.body()).contains(IBAN));
     }
@@ -813,11 +1152,19 @@ mod tests {
     #[test]
     fn l33_service_base_path_prefixed() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t, m) = tester(base_cfg(json!({"graphService":"http://graph.mock/proxy/ms/"})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"graphService":"http://graph.mock/proxy/ms/"})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert_eq!(r.status_code(), 200);
         let rec = m.rec.borrow();
-        assert!(rec.process_paths[0].starts_with(&format!("/proxy/ms/v1.0/users/{OID}/")), "{}", rec.process_paths[0]);
+        assert!(
+            rec.process_paths[0].starts_with(&format!("/proxy/ms/v1.0/users/{OID}/")),
+            "{}",
+            rec.process_paths[0]
+        );
     }
 
     // R15 — UTF-8 BOM + text/plain: unparseable for the policy, parseable for lenient upstreams
@@ -827,7 +1174,13 @@ mod tests {
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
         let mut b = b"\xef\xbb\xbf".to_vec();
         b.extend(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_payment","arguments":{"iban":IBAN}}}).to_string().into_bytes());
-        let r = t.request(UnitHttpRequest::post().with_path("/mcp").with_header("content-type", "text/plain").with_body(b).with_authentication_data(auth(json!({"oid": OID}))));
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/mcp")
+                .with_header("content-type", "text/plain")
+                .with_body(b)
+                .with_authentication_data(auth(json!({"oid": OID}))),
+        );
         assert_eq!(r.status_code(), 400);
         assert!(up.next().is_none());
     }
@@ -837,7 +1190,13 @@ mod tests {
     fn r16_encoded_request_rejected() {
         let up = upstream(&json!({}));
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), Scenario::default());
-        let r = t.request(UnitHttpRequest::post().with_path("/mcp").with_header("content-type", "application/octet-stream").with_header("content-encoding", "gzip").with_body(vec![0x1f, 0x8b, 8, 0, 1, 2, 3]));
+        let r = t.request(
+            UnitHttpRequest::post()
+                .with_path("/mcp")
+                .with_header("content-type", "application/octet-stream")
+                .with_header("content-encoding", "gzip")
+                .with_body(vec![0x1f, 0x8b, 8, 0, 1, 2, 3]),
+        );
         assert_eq!(r.status_code(), 400);
         assert!(up.next().is_none());
     }
@@ -845,7 +1204,10 @@ mod tests {
     // R17 — masked tool: free text in a JSON-RPC error is withheld, error.data masked
     #[test]
     fn r17_rpc_error_message_withheld() {
-        let up = Rc::new(TraceBackend::new(json_resp(200, &json!({"jsonrpc":"2.0","id":42,"error":{"code":-32000,"message":format!("lookup failed for {IBAN}"),"data":{"iban":IBAN}}}))));
+        let up = Rc::new(TraceBackend::new(json_resp(
+            200,
+            &json!({"jsonrpc":"2.0","id":42,"error":{"code":-32000,"message":format!("lookup failed for {IBAN}"),"data":{"iban":IBAN}}}),
+        )));
         let (mut t, _m) = tester(base_cfg(json!({})), up, Scenario::default());
         let r = t.request(call("get_customer", json!({"id":"1"})));
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN));
@@ -861,45 +1223,92 @@ mod tests {
         let atlas = json!({"entity":{"typeName":"azure_sql_table","attributes":{"qualifiedName":"q"}},"referredEntities":{
             "c1":{"typeName":"azure_sql_column","attributes":{"name":"iban"},"classifications":[{"typeName":"MICROSOFT.FINANCIAL.EU.IBAN"}]},
             "c2":{"typeName":"azure_sql_column","attributes":{"name":"region"},"classifications":[]}}});
-        let (mut t, _m) = tester(base_cfg(json!({})), upstream(&mcp_result(&rows)), Scenario { atlas: atlas.clone(), ..Default::default() });
+        let (mut t, _m) = tester(
+            base_cfg(json!({})),
+            upstream(&mcp_result(&rows)),
+            Scenario {
+                atlas: atlas.clone(),
+                ..Default::default()
+            },
+        );
         let r = t.request(call("get_customer", json!({"id":"1"})));
         let txt = String::from_utf8_lossy(r.body()).to_string();
         assert!(!txt.contains(IBAN), "{txt}");
         assert!(txt.contains("CH"), "known column kept: {txt}");
-        let (mut t2, _m2) = tester(base_cfg(json!({"unmappedFields":"allow"})), upstream(&mcp_result(&rows)), Scenario { atlas, ..Default::default() });
+        let (mut t2, _m2) = tester(
+            base_cfg(json!({"unmappedFields":"allow"})),
+            upstream(&mcp_result(&rows)),
+            Scenario {
+                atlas,
+                ..Default::default()
+            },
+        );
         let r2 = t2.request(call("get_customer", json!({"id":"1"})));
-        assert!(String::from_utf8_lossy(r2.body()).contains(IBAN), "allow = classified columns only");
+        assert!(
+            String::from_utf8_lossy(r2.body()).contains(IBAN),
+            "allow = classified columns only"
+        );
     }
 
     // R19 — +json media types are inspected (DLP), not waved through as non-JSON
     #[test]
     fn r19_plus_json_inspected() {
         let b = mcp_result(&json!({"memo":"x"})).to_string();
-        let up = Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "application/problem+json").with_body(b)));
-        let scen = Scenario { process_download: deny(), ..Default::default() };
+        let up = Rc::new(TraceBackend::new(
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "application/problem+json")
+                .with_body(b),
+        ));
+        let scen = Scenario {
+            process_download: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), up, scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-dlp");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-dlp"
+        );
     }
 
     // R20 — SSE answer of an unmasked tool goes through response DLP
     #[test]
     fn r20_sse_dlp_block() {
         let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"memo\"}]}}\n\n";
-        let up = Rc::new(TraceBackend::new(UnitHttpResponse::new(200).with_header("content-type", "text/event-stream").with_body(sse)));
-        let scen = Scenario { process_download: deny(), ..Default::default() };
+        let up = Rc::new(TraceBackend::new(
+            UnitHttpResponse::new(200)
+                .with_header("content-type", "text/event-stream")
+                .with_body(sse),
+        ));
+        let scen = Scenario {
+            process_download: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), up, scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-dlp");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-dlp"
+        );
     }
 
     // R21 — padding past maxInspectBytes is blocked by default (oversizeContent=block)
     #[test]
     fn r21_padding_blocked_by_default() {
         let up = upstream(&json!({}));
-        let (mut t, m) = tester(base_cfg(json!({"maxInspectBytes":1024})), Rc::clone(&up), Scenario::default());
-        let r = t.request(call("search_docs", json!({"q": format!("{} {IBAN}", "a".repeat(5000))})));
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "content-too-large");
+        let (mut t, m) = tester(
+            base_cfg(json!({"maxInspectBytes":1024})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
+        let r = t.request(call(
+            "search_docs",
+            json!({"q": format!("{} {IBAN}", "a".repeat(5000))}),
+        ));
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "content-too-large"
+        );
         assert!(up.next().is_none());
         assert_eq!(m.rec.borrow().process.len(), 0);
     }
@@ -911,19 +1320,36 @@ mod tests {
     #[test]
     fn c01_content_activities_contract() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let scen = Scenario { scopes: json!({"value":[]}), ..Default::default() };
+        let scen = Scenario {
+            scopes: json!({"value":[]}),
+            ..Default::default()
+        };
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         t.request(call("search_docs", json!({"q":"secret x"})));
         let rec = m.rec.borrow();
         assert_eq!(rec.activities.len(), 2);
         let a = &rec.activities[0];
-        assert!(a.get("contentToProcess").is_none(), "wrapper must be contentMetadata");
-        assert_eq!(a["userId"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "authenticated oid, same as the URL user");
+        assert!(
+            a.get("contentToProcess").is_none(),
+            "wrapper must be contentMetadata"
+        );
+        assert_eq!(
+            a["userId"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "authenticated oid, same as the URL user"
+        );
         assert_eq!(a["scopeIdentifier"], "scope-1");
-        assert!(a["id"].as_str().map_or(false, |s| !s.is_empty()));
-        assert_eq!(a["contentMetadata"]["activityMetadata"]["activity"], "uploadText");
-        assert!(a["contentMetadata"]["contentEntries"][0].get("content").is_none());
-        assert_eq!(rec.activities[1]["contentMetadata"]["activityMetadata"]["activity"], "downloadText");
+        assert!(a["id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            a["contentMetadata"]["activityMetadata"]["activity"],
+            "uploadText"
+        );
+        assert!(a["contentMetadata"]["contentEntries"][0]
+            .get("content")
+            .is_none());
+        assert_eq!(
+            rec.activities[1]["contentMetadata"]["activityMetadata"]["activity"],
+            "downloadText"
+        );
     }
 
     // C02 — processContent carries If-None-Match (unquoted ETag) and Prefer: evaluateInline for inline scopes
@@ -951,7 +1377,10 @@ mod tests {
         };
         let (mut t, m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         t.request(call("search_docs", json!({"q":"x"})));
-        assert!(up.next().is_some(), "offline evaluation never blocks inline");
+        assert!(
+            up.next().is_some(),
+            "offline evaluation never blocks inline"
+        );
         assert!(m.rec.borrow().process_hdrs.iter().all(|(_, p)| p.is_none()));
     }
 
@@ -967,21 +1396,33 @@ mod tests {
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert!(up.next().is_none());
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-dlp");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-dlp"
+        );
     }
 
     // C05 — dlpAction blockAccess blocks; restrictAccess+warn/audit does not
     #[test]
     fn c05_block_access_action() {
         let up = upstream(&json!({}));
-        let scen = Scenario { process_upload: json!({"policyActions":[{"@odata.type":"#microsoft.graph.dlpActionInfo","action":"blockAccess"}],"processingErrors":[],"protectionScopeState":"notModified"}), ..Default::default() };
+        let scen = Scenario {
+            process_upload: json!({"policyActions":[{"@odata.type":"#microsoft.graph.dlpActionInfo","action":"blockAccess"}],"processingErrors":[],"protectionScopeState":"notModified"}),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert!(up.next().is_none());
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-dlp");
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-dlp"
+        );
         for ra in ["warn", "audit"] {
             let up = upstream(&mcp_result(&json!({"ok":1})));
-            let scen = Scenario { process_upload: json!({"policyActions":[{"@odata.type":"#microsoft.graph.restrictAccessAction","action":"restrictAccess","restrictionAction":ra}],"processingErrors":[],"protectionScopeState":"notModified"}), ..Default::default() };
+            let scen = Scenario {
+                process_upload: json!({"policyActions":[{"@odata.type":"#microsoft.graph.restrictAccessAction","action":"restrictAccess","restrictionAction":ra}],"processingErrors":[],"protectionScopeState":"notModified"}),
+                ..Default::default()
+            };
             let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
             t.request(call("search_docs", json!({"q":"x"})));
             assert!(up.next().is_some(), "{ra} must not block");
@@ -992,12 +1433,21 @@ mod tests {
     #[test]
     fn c06_payment_required_is_explicit() {
         let up = upstream(&json!({}));
-        let scen = Scenario { process_status: 402, ..Default::default() };
+        let scen = Scenario {
+            process_status: 402,
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let r = t.request(call("search_docs", json!({"q":"x"})));
         assert!(up.next().is_none());
-        assert_eq!(body(&r)["result"]["_meta"]["purview-data-guard"]["reason"], "purview-unavailable");
-        assert!(t.logs().iter().any(|l| l.contains("HTTP 402 payment required")));
+        assert_eq!(
+            body(&r)["result"]["_meta"]["purview-data-guard"]["reason"],
+            "purview-unavailable"
+        );
+        assert!(t
+            .logs()
+            .iter()
+            .any(|l| l.contains("HTTP 402 payment required")));
     }
 
     // Dumps the policy's real outbound Graph bodies for the CSDL contract check
@@ -1005,13 +1455,23 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_contract_payloads() {
-        let out = std::env::var("PDG_DUMP").unwrap_or_else(|_| "target/contract-payloads.json".into());
+        let out =
+            std::env::var("PDG_DUMP").unwrap_or_else(|_| "target/contract-payloads.json".into());
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let cfg = base_cfg(json!({"agentBlueprintId":"11111111-2222-3333-4444-555555555555","agentInstanceId":"66666666-7777-8888-9999-000000000000"}));
+        let cfg = base_cfg(
+            json!({"agentBlueprintId":"11111111-2222-3333-4444-555555555555","agentInstanceId":"66666666-7777-8888-9999-000000000000"}),
+        );
         let (mut t, m) = tester(cfg.clone(), Rc::clone(&up), Scenario::default());
         t.request(call("search_docs", json!({"q":"x"})));
         let up2 = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t2, m2) = tester(cfg, Rc::clone(&up2), Scenario { scopes: json!({"value":[]}), ..Default::default() });
+        let (mut t2, m2) = tester(
+            cfg,
+            Rc::clone(&up2),
+            Scenario {
+                scopes: json!({"value":[]}),
+                ..Default::default()
+            },
+        );
         t2.request(call("search_docs", json!({"q":"x"})));
         let dump = json!({
             "compute": [serde_json::from_str::<Value>(&crate::purview::scopes_body("app-1")).unwrap()],
@@ -1027,7 +1487,11 @@ mod tests {
     #[test]
     fn t2a_binary_upload_not_buffered_no_purview_call() {
         let up = upstream(&json!({"ok":true}));
-        let (mut t, m) = tester(base_cfg(json!({"assetMappings":[]})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"assetMappings":[]})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         let req = UnitHttpRequest::post()
             .with_path("/files/upload")
             .with_header("content-type", "multipart/form-data; boundary=xyz")
@@ -1037,7 +1501,11 @@ mod tests {
         assert_eq!(r.status_code(), 200);
         assert!(up.next().is_some(), "binary REST upload must be forwarded");
         let rec = m.rec.borrow();
-        assert_eq!(rec.process.len(), 0, "no processContent for a body that was never buffered");
+        assert_eq!(
+            rec.process.len(),
+            0,
+            "no processContent for a body that was never buffered"
+        );
     }
 
     // T2b — binary body on an MCP route: uninspectable, rejected without buffering (415)
@@ -1077,24 +1545,75 @@ mod tests {
     #[test]
     fn t2c_body_gate_classification() {
         use crate::{classify_body, BodyGate};
-        assert_eq!(classify_body(Some("application/json"), Some(10), 1024, true), BodyGate::Buffer);
-        assert_eq!(classify_body(Some("application/vnd.api+json; charset=utf-8"), None, 1024, true), BodyGate::Buffer);
-        assert_eq!(classify_body(Some("text/plain"), Some(10), 1024, true), BodyGate::Buffer, "JSON under text/plain stays inspected (A18)");
-        assert_eq!(classify_body(None, Some(10), 1024, true), BodyGate::Buffer, "a missing content-type cannot skip inspection");
-        assert_eq!(classify_body(Some("multipart/form-data; boundary=x"), Some(10), 1024, true), BodyGate::NonJson);
-        assert_eq!(classify_body(Some("application/octet-stream"), None, 1024, true), BodyGate::NonJson);
-        assert_eq!(classify_body(Some("image/png"), Some(5_000_000), 1024, true), BodyGate::NonJson);
-        assert_eq!(classify_body(Some("application/json"), Some(5_000), 1024, true), BodyGate::TooLarge);
-        assert_eq!(classify_body(Some("application/json"), Some(5_000), 1024, false), BodyGate::Buffer, "truncate mode still buffers");
+        assert_eq!(
+            classify_body(Some("application/json"), Some(10), 1024, true),
+            BodyGate::Buffer
+        );
+        assert_eq!(
+            classify_body(
+                Some("application/vnd.api+json; charset=utf-8"),
+                None,
+                1024,
+                true
+            ),
+            BodyGate::Buffer
+        );
+        assert_eq!(
+            classify_body(Some("text/plain"), Some(10), 1024, true),
+            BodyGate::Buffer,
+            "JSON under text/plain stays inspected (A18)"
+        );
+        assert_eq!(
+            classify_body(None, Some(10), 1024, true),
+            BodyGate::Buffer,
+            "a missing content-type cannot skip inspection"
+        );
+        assert_eq!(
+            classify_body(
+                Some("multipart/form-data; boundary=x"),
+                Some(10),
+                1024,
+                true
+            ),
+            BodyGate::NonJson
+        );
+        assert_eq!(
+            classify_body(Some("application/octet-stream"), None, 1024, true),
+            BodyGate::NonJson
+        );
+        assert_eq!(
+            classify_body(Some("image/png"), Some(5_000_000), 1024, true),
+            BodyGate::NonJson
+        );
+        assert_eq!(
+            classify_body(Some("application/json"), Some(5_000), 1024, true),
+            BodyGate::TooLarge
+        );
+        assert_eq!(
+            classify_body(Some("application/json"), Some(5_000), 1024, false),
+            BodyGate::Buffer,
+            "truncate mode still buffers"
+        );
     }
 
     // T3a — A2A v0.3 tasks/* without an a2a-version header is detected by method
     #[test]
     fn t3a_a2a_v03_detected_by_method_without_header() {
         use crate::proto::{detect, Proto, ReqInfo};
-        for m in ["message/send", "message/stream", "tasks/get", "tasks/cancel", "agent/getAuthenticatedExtendedCard"] {
+        for m in [
+            "message/send",
+            "message/stream",
+            "tasks/get",
+            "tasks/cancel",
+            "agent/getAuthenticatedExtendedCard",
+        ] {
             let b = json!({"jsonrpc":"2.0","id":1,"method":m,"params":{}});
-            let info = ReqInfo { path: "/", mcp_header: false, a2a_header: false, body: Some(&b) };
+            let info = ReqInfo {
+                path: "/",
+                mcp_header: false,
+                a2a_header: false,
+                body: Some(&b),
+            };
             assert_eq!(detect("auto", &info), Proto::A2a, "{m}");
         }
     }
@@ -1103,13 +1622,29 @@ mod tests {
     #[test]
     fn t3b_a2a_v10_detected_and_blocked() {
         use crate::proto::{detect, Proto, ReqInfo};
-        for m in ["SendMessage", "SendStreamingMessage", "GetTask", "ListTasks", "CancelTask", "SubscribeToTask", "GetExtendedAgentCard"] {
+        for m in [
+            "SendMessage",
+            "SendStreamingMessage",
+            "GetTask",
+            "ListTasks",
+            "CancelTask",
+            "SubscribeToTask",
+            "GetExtendedAgentCard",
+        ] {
             let b = json!({"jsonrpc":"2.0","id":1,"method":m,"params":{}});
-            let info = ReqInfo { path: "/", mcp_header: false, a2a_header: false, body: Some(&b) };
+            let info = ReqInfo {
+                path: "/",
+                mcp_header: false,
+                a2a_header: false,
+                body: Some(&b),
+            };
             assert_eq!(detect("auto", &info), Proto::A2a, "{m}");
         }
         let up = upstream(&json!({}));
-        let scen = Scenario { process_upload: deny(), ..Default::default() };
+        let scen = Scenario {
+            process_upload: deny(),
+            ..Default::default()
+        };
         let (mut t, _m) = tester(base_cfg(json!({})), Rc::clone(&up), scen);
         let req = UnitHttpRequest::post()
             .with_path("/")
@@ -1128,7 +1663,11 @@ mod tests {
     #[test]
     fn t8_remote_cache_without_shared_storage_is_safe() {
         let up = upstream(&mcp_result(&json!({"ok":1})));
-        let (mut t, m) = tester(base_cfg(json!({"inspectResponses":false,"assetMappings":[],"cacheStore":"remote"})), Rc::clone(&up), Scenario::default());
+        let (mut t, m) = tester(
+            base_cfg(json!({"inspectResponses":false,"assetMappings":[],"cacheStore":"remote"})),
+            Rc::clone(&up),
+            Scenario::default(),
+        );
         for _ in 0..3 {
             let r = t.request(call("search_docs", json!({"q":"x"})));
             assert_eq!(r.status_code(), 200);
@@ -1142,8 +1681,15 @@ mod tests {
     #[test]
     fn t8b_remote_cache_still_blocks() {
         let up = upstream(&json!({}));
-        let scen = Scenario { process_upload: deny(), ..Default::default() };
-        let (mut t, _m) = tester(base_cfg(json!({"cacheStore":"remote"})), Rc::clone(&up), scen);
+        let scen = Scenario {
+            process_upload: deny(),
+            ..Default::default()
+        };
+        let (mut t, _m) = tester(
+            base_cfg(json!({"cacheStore":"remote"})),
+            Rc::clone(&up),
+            scen,
+        );
         let r = t.request(call("send_payment", json!({"iban": IBAN})));
         assert_eq!(body(&r)["result"]["isError"], true);
         assert!(up.next().is_none());
@@ -1152,26 +1698,46 @@ mod tests {
     // T1 — Policy Violations only on real enforcement: allowed, masked and audit-mode calls raise none
     #[test]
     fn t1_violation_only_on_block() {
-        let ok = json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"fine"}]}});
+        let ok =
+            json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"fine"}]}});
         let (mut t, _m) = tester(base_cfg(json!({})), upstream(&ok), Scenario::default());
         let r = t.request(call("search_docs", json!({"q": "x"})));
         assert_eq!(r.status_code(), 200);
-        assert!(r.violation().is_none(), "allowed call must not raise a violation");
+        assert!(
+            r.violation().is_none(),
+            "allowed call must not raise a violation"
+        );
 
         let rows = json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":format!("[{{\"iban\":\"{IBAN}\",\"region\":\"CH\"}}]")}]}});
         let (mut t, _m) = tester(base_cfg(json!({})), upstream(&rows), Scenario::default());
         let r = t.request(call("get_customer", json!({"id": "1"})));
         assert!(!String::from_utf8_lossy(r.body()).contains(IBAN), "masked");
-        assert!(r.violation().is_none(), "masked call must not raise a violation");
+        assert!(
+            r.violation().is_none(),
+            "masked call must not raise a violation"
+        );
 
-        let scen = Scenario { process_upload: deny(), ..Default::default() };
-        let (mut t, _m) = tester(base_cfg(json!({"mode": "audit"})), upstream(&ok), scen.clone());
+        let scen = Scenario {
+            process_upload: deny(),
+            ..Default::default()
+        };
+        let (mut t, _m) = tester(
+            base_cfg(json!({"mode": "audit"})),
+            upstream(&ok),
+            scen.clone(),
+        );
         let r = t.request(call("send_payment", json!({"iban": IBAN})));
-        assert!(r.violation().is_none(), "audit mode (would-block) must not raise a violation");
+        assert!(
+            r.violation().is_none(),
+            "audit mode (would-block) must not raise a violation"
+        );
 
         let (mut t, _m) = tester(base_cfg(json!({})), upstream(&ok), scen);
         let r = t.request(call("send_payment", json!({"iban": IBAN})));
         assert_eq!(body(&r)["result"]["isError"], true);
-        assert!(r.violation().is_some(), "a real block raises exactly the violation");
+        assert!(
+            r.violation().is_some(),
+            "a real block raises exactly the violation"
+        );
     }
 }

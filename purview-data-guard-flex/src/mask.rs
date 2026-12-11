@@ -104,8 +104,26 @@ pub struct Masker<'a> {
 
 /// Protocol envelope keys (MCP / JSON-RPC / A2A content items) never treated as data columns.
 const ENVELOPE: &[&str] = &[
-    "jsonrpc", "id", "type", "kind", "text", "iserror", "mimetype", "uri", "code", "message", "nextcursor",
-    "annotations", "audience", "priority", "lastmodified", "role", "messageid", "contextid", "taskid", "state",
+    "jsonrpc",
+    "id",
+    "type",
+    "kind",
+    "text",
+    "iserror",
+    "mimetype",
+    "uri",
+    "code",
+    "message",
+    "nextcursor",
+    "annotations",
+    "audience",
+    "priority",
+    "lastmodified",
+    "role",
+    "messageid",
+    "contextid",
+    "taskid",
+    "state",
 ];
 
 impl Masker<'_> {
@@ -139,7 +157,10 @@ impl Masker<'_> {
                 h.update(self.hash_key.as_bytes());
                 h.update([0u8]);
                 h.update(s.as_bytes());
-                Some(Value::String(format!("tok_{}", &hex::encode(h.finalize())[..16])))
+                Some(Value::String(format!(
+                    "tok_{}",
+                    &hex::encode(h.finalize())[..16]
+                )))
             }
         }
     }
@@ -166,12 +187,18 @@ impl Masker<'_> {
                 out.masked += 1;
             } else if let Some(child) = o.get_mut(&k) {
                 let lk = k.to_ascii_lowercase();
-                let unknown = self.known.map_or(false, |kn| !kn.contains(&lk) && !ENVELOPE.contains(&lk.as_str()));
-                let embedded_json = child.as_str().map_or(false, |t| {
+                let unknown = self
+                    .known
+                    .is_some_and(|kn| !kn.contains(&lk) && !ENVELOPE.contains(&lk.as_str()));
+                let embedded_json = child.as_str().is_some_and(|t| {
                     let t = t.trim_start();
-                    (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<Value>(child.as_str().unwrap_or("")).is_ok()
+                    (t.starts_with('{') || t.starts_with('['))
+                        && serde_json::from_str::<Value>(child.as_str().unwrap_or("")).is_ok()
                 });
-                if unknown && !embedded_json && matches!(child, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                if unknown
+                    && !embedded_json
+                    && matches!(child, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                {
                     *child = Value::Null;
                     out.masked += 1;
                 } else {
@@ -208,16 +235,31 @@ impl Masker<'_> {
     }
 }
 
-pub fn mask_document(doc: &mut Value, plan: &HashMap<String, (Action, String)>, hash_key: &str) -> Outcome {
+#[cfg(test)]
+pub fn mask_document(
+    doc: &mut Value,
+    plan: &HashMap<String, (Action, String)>,
+    hash_key: &str,
+) -> Outcome {
     mask_document_strict(doc, plan, hash_key, None)
 }
 
-pub fn mask_document_strict(doc: &mut Value, plan: &HashMap<String, (Action, String)>, hash_key: &str, known: Option<&std::collections::HashSet<String>>) -> Outcome {
+pub fn mask_document_strict(
+    doc: &mut Value,
+    plan: &HashMap<String, (Action, String)>,
+    hash_key: &str,
+    known: Option<&std::collections::HashSet<String>>,
+) -> Outcome {
     let mut out = Outcome::default();
     if plan.is_empty() && known.is_none() {
         return out;
     }
-    Masker { plan, hash_key, known }.walk(doc, &mut out, 0);
+    Masker {
+        plan,
+        hash_key,
+        known,
+    }
+    .walk(doc, &mut out, 0);
     out
 }
 
@@ -231,16 +273,22 @@ pub fn withhold_unstructured(doc: &mut Value) -> usize {
     let mut n = 0;
     // JSON-RPC error messages of masked tools are free text too (red-team A11).
     if let Some(m) = doc.pointer_mut("/error/message") {
-        if m.as_str().map_or(false, |t| !t.trim().is_empty() && t != WITHHELD_ERROR) {
+        if m.as_str()
+            .is_some_and(|t| !t.trim().is_empty() && t != WITHHELD_ERROR)
+        {
             *m = Value::String(WITHHELD_ERROR.into());
             n += 1;
         }
     }
-    if let Some(content) = doc.pointer_mut("/result/content").and_then(Value::as_array_mut) {
+    if let Some(content) = doc
+        .pointer_mut("/result/content")
+        .and_then(Value::as_array_mut)
+    {
         for c in content.iter_mut() {
             if let Some(t) = c.get("text").and_then(Value::as_str) {
                 let trimmed = t.trim_start();
-                let is_json = (trimmed.starts_with('{') || trimmed.starts_with('[')) && serde_json::from_str::<Value>(t).is_ok();
+                let is_json = (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && serde_json::from_str::<Value>(t).is_ok();
                 if !is_json && !t.trim().is_empty() {
                     c["text"] = Value::String(WITHHELD.into());
                     n += 1;
@@ -266,17 +314,35 @@ mod t {
 
     fn rules() -> Vec<Rule> {
         vec![
-            Rule { pattern: "MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER".into(), action: Action::Last4 },
-            Rule { pattern: "MICROSOFT.FINANCIAL.*".into(), action: Action::Null },
-            Rule { pattern: "MICROSOFT.PERSONAL.EMAIL".into(), action: Action::Hash },
-            Rule { pattern: "MICROSOFT.PERSONAL.*".into(), action: Action::Redact },
-            Rule { pattern: "CUSTOM.TRADE_SECRET".into(), action: Action::Block },
+            Rule {
+                pattern: "MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER".into(),
+                action: Action::Last4,
+            },
+            Rule {
+                pattern: "MICROSOFT.FINANCIAL.*".into(),
+                action: Action::Null,
+            },
+            Rule {
+                pattern: "MICROSOFT.PERSONAL.EMAIL".into(),
+                action: Action::Hash,
+            },
+            Rule {
+                pattern: "MICROSOFT.PERSONAL.*".into(),
+                action: Action::Redact,
+            },
+            Rule {
+                pattern: "CUSTOM.TRADE_SECRET".into(),
+                action: Action::Block,
+            },
         ]
     }
 
     fn cols() -> ColumnClasses {
         let mut c = ColumnClasses::new();
-        c.insert("card".into(), vec!["MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER".into()]);
+        c.insert(
+            "card".into(),
+            vec!["MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER".into()],
+        );
         c.insert("iban".into(), vec!["MICROSOFT.FINANCIAL.EU.IBAN".into()]);
         c.insert("email".into(), vec!["MICROSOFT.PERSONAL.EMAIL".into()]);
         c.insert("name".into(), vec!["MICROSOFT.PERSONAL.NAME".into()]);
@@ -297,7 +363,13 @@ mod t {
     #[test]
     fn strictest_action_wins_for_multi_classified_column() {
         let mut c = ColumnClasses::new();
-        c.insert("x".into(), vec!["MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER".into(), "MICROSOFT.PERSONAL.NAME".into()]);
+        c.insert(
+            "x".into(),
+            vec![
+                "MICROSOFT.FINANCIAL.CREDIT_CARD_NUMBER".into(),
+                "MICROSOFT.PERSONAL.NAME".into(),
+            ],
+        );
         let plan = resolve(&c, &rules());
         assert_eq!(plan["x"].0, Action::Redact);
     }
@@ -320,7 +392,8 @@ mod t {
     fn masks_json_embedded_in_mcp_text_content() {
         let plan = resolve(&cols(), &rules());
         let inner = json!([{"iban":"DE89370400440532013000","region":"DE"}]).to_string();
-        let mut doc = json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":inner}]}});
+        let mut doc =
+            json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":inner}]}});
         let o = mask_document(&mut doc, &plan, "k");
         assert_eq!(o.masked, 1);
         let t = doc["result"]["content"][0]["text"].as_str().unwrap();
@@ -380,7 +453,10 @@ mod t {
     #[test]
     fn empty_plan_is_noop() {
         let mut d = json!({"iban":"x"});
-        assert_eq!(mask_document(&mut d, &HashMap::new(), ""), Outcome::default());
+        assert_eq!(
+            mask_document(&mut d, &HashMap::new(), ""),
+            Outcome::default()
+        );
         assert_eq!(d["iban"], "x");
     }
 }

@@ -22,7 +22,9 @@ pub fn pct(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => o.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                o.push(b as char)
+            }
             _ => o.push_str(&format!("%{b:02X}")),
         }
     }
@@ -60,12 +62,21 @@ pub struct Token {
 
 pub fn parse_token(body: &[u8]) -> Result<Token, String> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "token: invalid json".to_string())?;
-    let at = v.get("access_token").and_then(Value::as_str).ok_or("token: no access_token")?;
+    let at = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or("token: no access_token")?;
     let exp = v
         .get("expires_in")
-        .and_then(|e| e.as_u64().or_else(|| e.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|e| {
+            e.as_u64()
+                .or_else(|| e.as_str().and_then(|s| s.parse().ok()))
+        })
         .unwrap_or(300);
-    Ok(Token { access_token: at.to_string(), expires_in: exp })
+    Ok(Token {
+        access_token: at.to_string(),
+        expires_in: exp,
+    })
 }
 
 pub fn scopes_path(ver: &str, user: &str) -> String {
@@ -145,28 +156,51 @@ pub fn is_block_action(pa: &Value) -> bool {
     if action.eq_ignore_ascii_case("blockAccess") {
         return true;
     }
-    let restriction = pa.get("restrictionAction").and_then(Value::as_str).unwrap_or("block");
-    (action.eq_ignore_ascii_case("restrictAccess") || ty.ends_with("restrictAccessAction")) && restriction.eq_ignore_ascii_case("block")
+    let restriction = pa
+        .get("restrictionAction")
+        .and_then(Value::as_str)
+        .unwrap_or("block");
+    (action.eq_ignore_ascii_case("restrictAccess") || ty.ends_with("restrictAccessAction"))
+        && restriction.eq_ignore_ascii_case("block")
 }
 
 /// ETag from protectionScopes/compute, as sent back in `If-None-Match` and `scopeIdentifier`.
 /// Surrounding quotes are stripped, matching Microsoft's reference client.
 pub fn normalize_etag(e: &str) -> String {
     let t = e.trim();
-    t.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(t).to_string()
+    t.strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .unwrap_or(t)
+        .to_string()
 }
 
 pub fn parse_scopes(body: &[u8], app_id: &str, etag: Option<String>) -> Result<Scope, String> {
     let v: Value = serde_json::from_slice(body).map_err(|_| "scopes: invalid json".to_string())?;
-    let arr = v.get("value").and_then(Value::as_array).ok_or("scopes: no value[]")?;
-    let mut s = Scope { etag, ..Default::default() };
+    let arr = v
+        .get("value")
+        .and_then(Value::as_array)
+        .ok_or("scopes: no value[]")?;
+    let mut s = Scope {
+        etag,
+        ..Default::default()
+    };
     for sc in arr.iter().filter(|sc| location_matches(sc, app_id)) {
-        let acts = sc.get("activities").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let acts = sc
+            .get("activities")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
         // executionMode is an evolvable enum: only an explicit evaluateOffline skips inline
         // evaluation; missing or unknown values fail closed to inline (same rule as the
         // Microsoft Agent Framework Purview middleware, docs/4-sources.md).
-        let inline = !sc.get("executionMode").and_then(Value::as_str).map_or(false, |m| m.eq_ignore_ascii_case("evaluateOffline"));
-        let restrict = sc.get("policyActions").and_then(Value::as_array).map_or(false, |a| a.iter().any(is_block_action));
+        let inline = !sc
+            .get("executionMode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("evaluateOffline"));
+        let restrict = sc
+            .get("policyActions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(is_block_action));
         // most restrictive wins when an activity appears in several scopes
         if acts.contains("uploadtext") {
             s.upload = true;
@@ -206,8 +240,15 @@ pub struct ProcessInput<'a> {
 /// content entry carries no `content`. (The Learn example shows `contentToProcess`; the CSDL and
 /// Microsoft's reference client use `contentMetadata`, which we follow. See docs/4-sources.md.)
 pub fn activities_body(p: &ProcessInput, user_id: &str, scope_identifier: Option<&str>) -> String {
-    let mut inner: Value = serde_json::from_str(&process_body(&ProcessInput { with_content: false, ..*p })).unwrap_or(Value::Null);
-    let meta = inner.get_mut("contentToProcess").map(Value::take).unwrap_or(Value::Null);
+    let mut inner: Value = serde_json::from_str(&process_body(&ProcessInput {
+        with_content: false,
+        ..*p
+    }))
+    .unwrap_or(Value::Null);
+    let meta = inner
+        .get_mut("contentToProcess")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
     let mut v = json!({"id": p.identifier, "userId": user_id, "contentMetadata": meta});
     if let Some(s) = scope_identifier.filter(|s| !s.is_empty()) {
         v["scopeIdentifier"] = json!(s);
@@ -239,7 +280,10 @@ pub fn process_body(p: &ProcessInput) -> String {
             "integratedAppMetadata": integrated_app()
         }
     });
-    if let Some(entry) = v.pointer_mut("/contentToProcess/contentEntries/0").and_then(Value::as_object_mut) {
+    if let Some(entry) = v
+        .pointer_mut("/contentToProcess/contentEntries/0")
+        .and_then(Value::as_object_mut)
+    {
         if !p.with_content {
             entry.remove("content");
         }
@@ -263,20 +307,28 @@ pub struct Verdict {
 }
 
 pub fn parse_process(body: &[u8]) -> Result<Verdict, String> {
-    let v: Value = serde_json::from_slice(body).map_err(|_| "processContent: invalid json".to_string())?;
+    let v: Value =
+        serde_json::from_slice(body).map_err(|_| "processContent: invalid json".to_string())?;
     if !v.is_object() {
         return Err("processContent: not an object".into());
     }
     let block = v
         .get("policyActions")
         .and_then(Value::as_array)
-        .map_or(false, |a| a.iter().any(is_block_action));
+        .is_some_and(|a| a.iter().any(is_block_action));
     let scope_modified = v
         .get("protectionScopeState")
         .and_then(Value::as_str)
-        .map_or(false, |s| s.eq_ignore_ascii_case("modified"));
-    let errors = v.get("processingErrors").and_then(Value::as_array).map_or(0, |a| a.len());
-    Ok(Verdict { block, scope_modified, errors })
+        .is_some_and(|s| s.eq_ignore_ascii_case("modified"));
+    let errors = v
+        .get("processingErrors")
+        .and_then(Value::as_array)
+        .map_or(0, |a| a.len());
+    Ok(Verdict {
+        block,
+        scope_modified,
+        errors,
+    })
 }
 
 pub fn atlas_path(type_name: &str, qualified_name: &str, api_version: &str) -> String {
@@ -291,7 +343,11 @@ pub fn atlas_path(type_name: &str, qualified_name: &str, api_version: &str) -> S
 fn class_names(e: &Value) -> Vec<String> {
     e.get("classifications")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|c| c.get("typeName").and_then(Value::as_str).map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.get("typeName").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -309,11 +365,16 @@ pub fn parse_atlas_columns(body: &[u8]) -> Result<ColumnClasses, String> {
             if !(ty.ends_with("_column") || ty == "column" || ty.ends_with("_field")) {
                 continue;
             }
-            let name = e.pointer("/attributes/name").and_then(Value::as_str).unwrap_or("");
+            let name = e
+                .pointer("/attributes/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let classes = class_names(e);
             // unclassified columns are kept (empty list): strict mode needs the full column set
             if !name.is_empty() {
-                out.entry(name.to_ascii_lowercase()).or_default().extend(classes);
+                out.entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .extend(classes);
             }
         }
     }
@@ -336,8 +397,15 @@ mod t {
     fn token_roundtrip() {
         let f = token_form("cid", "s&cr=t", GRAPH_SCOPE);
         assert!(f.contains("client_secret=s%26cr%3Dt"));
-        let t = parse_token(br#"{"token_type":"Bearer","expires_in":3599,"access_token":"abc"}"#).unwrap();
-        assert_eq!(t, Token { access_token: "abc".into(), expires_in: 3599 });
+        let t = parse_token(br#"{"token_type":"Bearer","expires_in":3599,"access_token":"abc"}"#)
+            .unwrap();
+        assert_eq!(
+            t,
+            Token {
+                access_token: "abc".into(),
+                expires_in: 3599
+            }
+        );
         assert!(parse_token(br#"{"error":"invalid_client"}"#).is_err());
     }
 
@@ -359,9 +427,24 @@ mod t {
     #[test]
     fn process_parsing() {
         let block = br##"{"protectionScopeState":"notModified","policyActions":[{"@odata.type":"#microsoft.graph.restrictAccessAction","action":"restrictAccess","restrictionAction":"block"}],"processingErrors":[]}"##;
-        assert_eq!(parse_process(block).unwrap(), Verdict { block: true, scope_modified: false, errors: 0 });
-        let allow = br#"{"protectionScopeState":"modified","policyActions":[],"processingErrors":[]}"#;
-        assert_eq!(parse_process(allow).unwrap(), Verdict { block: false, scope_modified: true, errors: 0 });
+        assert_eq!(
+            parse_process(block).unwrap(),
+            Verdict {
+                block: true,
+                scope_modified: false,
+                errors: 0
+            }
+        );
+        let allow =
+            br#"{"protectionScopeState":"modified","policyActions":[],"processingErrors":[]}"#;
+        assert_eq!(
+            parse_process(allow).unwrap(),
+            Verdict {
+                block: false,
+                scope_modified: true,
+                errors: 0
+            }
+        );
         let warn = br#"{"policyActions":[{"action":"restrictAccess","restrictionAction":"warn"}]}"#;
         assert!(!parse_process(warn).unwrap().block);
         assert!(parse_process(b"null").is_err());
@@ -371,21 +454,59 @@ mod t {
     #[test]
     fn process_body_shape() {
         let b = process_body(&ProcessInput {
-            activity: "uploadText", text: "hi \"quoted\"", truncated: false, correlation_id: "c", sequence: 0,
-            identifier: "i", name: "n", now_rfc3339: "2026-12-09T00:00:00Z", app_id: "A", app_name: "N", app_version: "1",
-            agent: Some(("bp-1", "", "Order agent")), with_content: true,
+            activity: "uploadText",
+            text: "hi \"quoted\"",
+            truncated: false,
+            correlation_id: "c",
+            sequence: 0,
+            identifier: "i",
+            name: "n",
+            now_rfc3339: "2026-12-09T00:00:00Z",
+            app_id: "A",
+            app_name: "N",
+            app_version: "1",
+            agent: Some(("bp-1", "", "Order agent")),
+            with_content: true,
         });
         let v: Value = serde_json::from_str(&b).unwrap();
-        assert_eq!(v["contentToProcess"]["activityMetadata"]["activity"], "uploadText");
-        assert_eq!(v["contentToProcess"]["contentEntries"][0]["content"]["data"], "hi \"quoted\"");
-        assert_eq!(v["contentToProcess"]["protectedAppMetadata"]["applicationLocation"]["value"], "A");
-        assert_eq!(v["contentToProcess"]["contentEntries"][0]["agents"][0]["blueprintId"], "bp-1");
-        assert!(v["contentToProcess"]["contentEntries"][0]["agents"][0].get("identifier").is_none());
+        assert_eq!(
+            v["contentToProcess"]["activityMetadata"]["activity"],
+            "uploadText"
+        );
+        assert_eq!(
+            v["contentToProcess"]["contentEntries"][0]["content"]["data"],
+            "hi \"quoted\""
+        );
+        assert_eq!(
+            v["contentToProcess"]["protectedAppMetadata"]["applicationLocation"]["value"],
+            "A"
+        );
+        assert_eq!(
+            v["contentToProcess"]["contentEntries"][0]["agents"][0]["blueprintId"],
+            "bp-1"
+        );
+        assert!(v["contentToProcess"]["contentEntries"][0]["agents"][0]
+            .get("identifier")
+            .is_none());
         let a = process_body(&ProcessInput {
-            activity: "uploadText", text: "SECRET", truncated: false, correlation_id: "c", sequence: 0,
-            identifier: "i", name: "n", now_rfc3339: "t", app_id: "A", app_name: "N", app_version: "1", agent: None, with_content: false,
+            activity: "uploadText",
+            text: "SECRET",
+            truncated: false,
+            correlation_id: "c",
+            sequence: 0,
+            identifier: "i",
+            name: "n",
+            now_rfc3339: "t",
+            app_id: "A",
+            app_name: "N",
+            app_version: "1",
+            agent: None,
+            with_content: false,
         });
-        assert!(!a.contains("SECRET"), "contentActivities must not carry content");
+        assert!(
+            !a.contains("SECRET"),
+            "contentActivities must not carry content"
+        );
     }
 
     #[test]
@@ -402,9 +523,16 @@ mod t {
         assert_eq!(normalize_etag(" abc "), "abc");
         assert_eq!(normalize_etag("W/\"abc\""), "W/\"abc\"");
         assert!(is_block_action(&json!({"action":"blockAccess"})));
-        assert!(is_block_action(&json!({"action":"restrictAccess","restrictionAction":"block"})));
-        assert!(is_block_action(&json!({"action":"restrictAccess"})), "incomplete verdict fails closed");
-        assert!(!is_block_action(&json!({"action":"restrictAccess","restrictionAction":"warn"})));
+        assert!(is_block_action(
+            &json!({"action":"restrictAccess","restrictionAction":"block"})
+        ));
+        assert!(
+            is_block_action(&json!({"action":"restrictAccess"})),
+            "incomplete verdict fails closed"
+        );
+        assert!(!is_block_action(
+            &json!({"action":"restrictAccess","restrictionAction":"warn"})
+        ));
         assert!(!is_block_action(&json!({"action":"notifyUser"})));
         assert!(!is_block_action(&json!({"action":"policyTip"})));
     }
@@ -412,15 +540,28 @@ mod t {
     #[test]
     fn activities_body_shape() {
         let p = ProcessInput {
-            activity: "uploadText", text: "SECRET", truncated: false, correlation_id: "c", sequence: 0, identifier: "c-0",
-            name: "op", now_rfc3339: "2026-01-01T00:00:00Z", app_id: "A", app_name: "n", app_version: "1", agent: None, with_content: true,
+            activity: "uploadText",
+            text: "SECRET",
+            truncated: false,
+            correlation_id: "c",
+            sequence: 0,
+            identifier: "c-0",
+            name: "op",
+            now_rfc3339: "2026-01-01T00:00:00Z",
+            app_id: "A",
+            app_name: "n",
+            app_version: "1",
+            agent: None,
+            with_content: true,
         };
         let v: Value = serde_json::from_str(&activities_body(&p, "u1", Some("e1"))).unwrap();
         assert_eq!(v["userId"], "u1");
         assert_eq!(v["scopeIdentifier"], "e1");
         assert_eq!(v["id"], "c-0");
         assert!(v.get("contentToProcess").is_none());
-        assert!(v["contentMetadata"]["contentEntries"][0].get("content").is_none());
+        assert!(v["contentMetadata"]["contentEntries"][0]
+            .get("content")
+            .is_none());
         assert!(!v.to_string().contains("SECRET"));
         let v: Value = serde_json::from_str(&activities_body(&p, "u1", None)).unwrap();
         assert!(v.get("scopeIdentifier").is_none());
@@ -439,6 +580,9 @@ mod t {
         assert!(c["region"].is_empty());
         assert_eq!(c["iban"], vec!["MICROSOFT.FINANCIAL.EU.IBAN".to_string()]);
         assert!(parse_atlas_columns(br#"{"errorCode":"ATLAS-404"}"#).is_err());
-        assert!(atlas_path("azure_sql_table", "mssql://s/db/dbo/t", "2023-09-01").contains("qualifiedName=mssql%3A%2F%2Fs%2Fdb%2Fdbo%2Ft"));
+        assert!(
+            atlas_path("azure_sql_table", "mssql://s/db/dbo/t", "2023-09-01")
+                .contains("qualifiedName=mssql%3A%2F%2Fs%2Fdb%2Fdbo%2Ft")
+        );
     }
 }
