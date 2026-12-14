@@ -2016,4 +2016,39 @@ mod tests {
         );
         assert!(r.header(CFG_ERR).is_none());
     }
+
+    #[test]
+    fn config_parse_error_never_echoes_config_values() {
+        const CANARY: &str = "CANARY-SECRET-7f3a";
+        // A string where a number is expected: serde_json's Display quotes the value.
+        let cfg = format!("{{\n  \"clientSecret\": \"{CANARY}\",\n  \"classificationCacheTtlSeconds\": \"{CANARY}\"\n}}");
+        let err = serde_json::from_slice::<crate::generated::config::Config>(cfg.as_bytes())
+            .expect_err("a string in a numeric field must not parse");
+        // Sanity: the raw serde_json text really does echo the value, so this test is meaningful.
+        assert!(
+            err.to_string().contains(CANARY),
+            "premise: Display echoes the value"
+        );
+        let msg = crate::config_parse_error(&err);
+        assert!(
+            !msg.contains(CANARY),
+            "secret leaked into error text: {msg}"
+        );
+        assert!(!msg.contains("clientSecret"), "{msg}");
+        assert!(
+            msg.contains("line 3 column"),
+            "position info missing: {msg}"
+        );
+        assert!(msg.contains("wrong type"), "category missing: {msg}");
+        // Syntax / EOF failures are redacted the same way.
+        let bad = serde_json::from_slice::<crate::generated::config::Config>(
+            format!("{{\"clientSecret\": \"{CANARY}\" \"x\"").as_bytes(),
+        )
+        .expect_err("syntax error");
+        let msg = crate::config_parse_error(&bad);
+        assert!(
+            !msg.contains(CANARY) && msg.contains("syntax error at line 1"),
+            "{msg}"
+        );
+    }
 }
