@@ -39,6 +39,7 @@ All Graph calls use v1.0 endpoints that have been GA since 2025-07-01:
 | `tokenService` / `graphService` | Global cloud | Override for US Gov L4/L5. 21Vianet is not supported by Microsoft. |
 | `graphApiVersion` | `v1.0` | GA only. `beta` is not accepted (from 1.0.1). |
 | `purviewService` | (empty) | Purview account endpoint for Data Map lookups. |
+| `purviewApiVersion` | `2023-09-01` | `api-version` query parameter for Data Map (Atlas v2) calls. |
 | `protectedAppId` | (required) | Entra app ID of the governed AI app (DLP policy location). |
 | `protectedAppName` / `protectedAppVersion` | | Shown in Purview audit / DSPM for AI. |
 | `agentBlueprintId` / `agentInstanceId` | (empty) | Optional Entra Agent ID info, sent as `agents[]`. |
