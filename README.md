@@ -51,6 +51,7 @@ python3 -I playground/contract/graph_contract.py --csdl /tmp/graph-v1.xml --payl
 ```
 
 ## Changes
+- **1.0.2** (2026-12-21): security hardening, no behaviour change. Configuration parse errors no longer quote configuration values (sensitive values included): the message carries the error category, line and column only (canary unit test). The PDK-generated `init` gets the same redaction at build time (`redact-generated-init.sed`, run by `make build-asset-files`; the build fails if the raw dump survives).
 - **1.0.1** (2026-12-11): `defaultClassifiedAction` (default `redact`; `allow` = 1.0.0 behaviour) so a classified column without a mask rule is masked; loud configuration errors (`config_invalid` log line + `x-p4a-config-error` header, values never logged); `graphApiVersion` is GA-only (`beta` removed); GUID patterns on `tenantId` / `fallbackUserId`; docs: the three layers (DLP live / classifications cached / rules static), catch-all example, shared Log Search FAQ note; clippy/fmt clean.
 - **1.0.0** (2026-12-10): Tommaso review fixes T1-T9, remote cache.
 

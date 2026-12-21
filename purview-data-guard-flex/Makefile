@@ -25,6 +25,10 @@ setup: install-cargo-anypoint install-llvm-cov ## Setup Cargo Anypoint to build,
 build-asset-files:  ## Retrieves the definition from exchange
 	@anypoint-cli-v4 pdk fetch-policy --gav=$(DEFINITION_GAV)
 	@cargo anypoint config-gen --output ./src/generated/config.rs
+	@sed -f redact-generated-init.sed ./src/generated/config.rs > ./src/generated/config.rs.tmp && mv ./src/generated/config.rs.tmp ./src/generated/config.rs
+	@! grep -q 'from_utf8_lossy(abi.get_configuration())' ./src/generated/config.rs || { echo 'ERROR: generated init still dumps the raw configuration (redact-generated-init.sed did not match)'; exit 1; }
+	@! grep -q 'Failed to parse configuration (value withheld)' ./src/generated/config.rs || grep -q 'err.column()' ./src/generated/config.rs || { echo 'ERROR: partial redaction of generated init'; exit 1; }
+	-@rustfmt --edition 2021 ./src/generated/config.rs 2>/dev/null
 
 .PHONY: build
 build: ## Builds the policy implementation

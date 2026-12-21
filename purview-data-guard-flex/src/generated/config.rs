@@ -125,9 +125,10 @@ pub struct Config {
 fn init(abi: &dyn pdk::flex_abi::api::FlexAbi) -> Result<(), anyhow::Error> {
     let config: Config = serde_json::from_slice(abi.get_configuration()).map_err(|err| {
         anyhow::anyhow!(
-            "Failed to parse configuration '{}'. Cause: {}",
-            String::from_utf8_lossy(abi.get_configuration()),
-            err
+            "Failed to parse configuration (value withheld). Cause: {:?} at line {} column {}",
+            err.classify(),
+            err.line(),
+            err.column()
         )
     })?;
     if config.graph_service.is_some() {
